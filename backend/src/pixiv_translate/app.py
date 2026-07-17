@@ -2,19 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from collections.abc import AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
+from .config import Settings
+from .factory import build_pipeline
 from .jobs import JobStore
 from .models import JobAccepted, JobSnapshot, JobStage
-from .pipeline import TranslationPipeline
 
 
-MAX_IMAGE_BYTES = int(os.getenv("PIXIV_AT_MAX_IMAGE_MB", "25")) * 1024 * 1024
+settings = Settings.from_env()
+MAX_IMAGE_BYTES = settings.max_image_mb * 1024 * 1024
 
 app = FastAPI(
     title="Pixiv AutoTranslate Backend",
@@ -30,13 +31,17 @@ app.add_middleware(
 )
 
 store = JobStore()
-pipeline = TranslationPipeline()
+pipeline = build_pipeline(settings)
 active_tasks: set[asyncio.Task] = set()
 
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    return {"status": "ok", "provider": os.getenv("PIXIV_AT_PROVIDER", "mock")}
+    return {
+        "status": "ok",
+        "ocr_provider": settings.ocr_provider,
+        "translator_provider": settings.translator_provider,
+    }
 
 
 @app.post("/v1/jobs", response_model=JobAccepted, status_code=status.HTTP_202_ACCEPTED)
@@ -126,4 +131,3 @@ async def _run_job(job_id: str, image_bytes: bytes, source_url: str | None) -> N
             return
         job.error = str(exc)
         store.add_event(job_id, JobStage.FAILED, str(exc), 1.0)
-
