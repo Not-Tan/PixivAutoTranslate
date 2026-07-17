@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Pixiv AutoTranslate (Skeleton)",
+  "version": "0.1.0",
+  "description": "Streams Pixiv artwork to a local translation pipeline and overlays translated text.",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "https://www.pixiv.net/*",
+    "https://i.pximg.net/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Pixiv AutoTranslate",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.pixiv.net/*"],
+      "js": ["content-script.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "pixiv_cdn_referrer",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  }
+}

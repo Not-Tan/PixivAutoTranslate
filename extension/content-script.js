@@ -1,0 +1,208 @@
+const DEFAULT_SETTINGS = Object.freeze({
+  backendUrl: "http://127.0.0.1:8000",
+  autoTranslate: false,
+  showTranslations: true,
+});
+
+const processedSources = new Set();
+const controllers = new Map();
+let settings = { ...DEFAULT_SETTINGS };
+let scanScheduled = false;
+
+class ImageOverlay {
+  constructor(image) {
+    this.image = image;
+    this.host = document.createElement("div");
+    this.host.dataset.pixivAutoTranslate = "overlay";
+    this.shadow = this.host.attachShadow({ mode: "closed" });
+    this.shadow.innerHTML = `
+      <style>
+        :host { all: initial; position: fixed; z-index: 2147483646; pointer-events: none; }
+        .root { position: relative; width: 100%; height: 100%; overflow: hidden; }
+        .status {
+          position: absolute; top: 8px; left: 8px; max-width: calc(100% - 16px);
+          padding: 6px 9px; border-radius: 7px; background: rgba(17, 24, 39, .88);
+          color: white; font: 600 12px/1.35 system-ui, sans-serif;
+          box-shadow: 0 2px 10px rgba(0, 0, 0, .25);
+        }
+        .region {
+          position: absolute; display: flex; align-items: center; justify-content: center;
+          box-sizing: border-box; overflow: hidden; padding: 4px; border-radius: 5px;
+          background: rgba(255, 255, 255, .92); color: #111827; text-align: center;
+          font: 700 clamp(10px, 1.7vw, 24px)/1.15 system-ui, sans-serif;
+          text-wrap: balance; overflow-wrap: anywhere;
+          text-shadow: 0 1px 0 white; box-shadow: 0 0 0 1px rgba(17, 24, 39, .16);
+        }
+        .hidden { display: none; }
+      </style>
+      <div class="root"><div class="status">Queued...</div></div>`;
+    this.root = this.shadow.querySelector(".root");
+    this.status = this.shadow.querySelector(".status");
+    document.documentElement.append(this.host);
+    this.updatePosition();
+  }
+
+  updatePosition() {
+    if (!this.image.isConnected) {
+      this.destroy();
+      return;
+    }
+    const rect = this.image.getBoundingClientRect();
+    Object.assign(this.host.style, {
+      left: `${rect.left}px`,
+      top: `${rect.top}px`,
+      width: `${rect.width}px`,
+      height: `${rect.height}px`,
+      display: settings.showTranslations && rect.width > 0 && rect.height > 0 ? "block" : "none",
+    });
+  }
+
+  setProgress(event) {
+    const percent = Math.round((event.progress || 0) * 100);
+    this.status.textContent = `${event.message || event.stage} (${percent}%)`;
+  }
+
+  render(result) {
+    this.root.querySelectorAll(".region").forEach((node) => node.remove());
+    for (const region of result.regions || []) {
+      const node = document.createElement("div");
+      node.className = "region";
+      node.textContent = region.translated_text;
+      node.title = region.source_text;
+      const box = region.bbox;
+      Object.assign(node.style, {
+        left: `${box.x * 100}%`,
+        top: `${box.y * 100}%`,
+        width: `${box.width * 100}%`,
+        height: `${box.height * 100}%`,
+      });
+      this.root.append(node);
+    }
+    this.status.classList.add("hidden");
+  }
+
+  fail(message) {
+    this.status.textContent = message;
+    this.status.style.background = "rgba(153, 27, 27, .92)";
+  }
+
+  destroy() {
+    this.host.remove();
+    controllers.delete(this.image);
+  }
+}
+
+async function translateImage(image, force = false) {
+  const imageUrl = image.currentSrc || image.src;
+  if (!isCandidate(image, imageUrl) || (!force && processedSources.has(imageUrl))) {
+    return;
+  }
+
+  processedSources.add(imageUrl);
+  const overlay = controllers.get(image) || new ImageOverlay(image);
+  controllers.set(image, overlay);
+  overlay.status.classList.remove("hidden");
+  overlay.status.textContent = "Fetching source image...";
+
+  const response = await chrome.runtime.sendMessage({
+    type: "PIXIV_AT_SUBMIT_IMAGE",
+    imageUrl,
+  });
+
+  if (!response?.ok) {
+    overlay.fail(response?.error || "Could not submit this image.");
+    return;
+  }
+
+  watchJob(response.job, overlay);
+}
+
+function watchJob(job, overlay) {
+  const backend = settings.backendUrl.replace(/\/$/, "");
+  const source = new EventSource(`${backend}${job.events_url}`);
+  const progressStages = ["queued", "detecting", "recognizing", "translating", "inpainting"];
+
+  for (const stage of progressStages) {
+    source.addEventListener(stage, (message) => {
+      overlay.setProgress(JSON.parse(message.data));
+    });
+  }
+
+  source.addEventListener("completed", (message) => {
+    const event = JSON.parse(message.data);
+    overlay.render(event.payload.result);
+    source.close();
+  });
+
+  source.addEventListener("failed", (message) => {
+    const event = JSON.parse(message.data);
+    overlay.fail(event.message || "Translation failed.");
+    source.close();
+  });
+
+  source.onerror = () => {
+    if (source.readyState === EventSource.CLOSED) {
+      overlay.fail("Lost connection to the local backend.");
+    }
+  };
+}
+
+function isCandidate(image, imageUrl) {
+  if (!imageUrl) return false;
+  let url;
+  try {
+    url = new URL(imageUrl);
+  } catch {
+    return false;
+  }
+  if (url.hostname !== "i.pximg.net") return false;
+  const width = image.naturalWidth || image.width;
+  const height = image.naturalHeight || image.height;
+  return width >= 400 && height >= 400;
+}
+
+function scanVisible(force = false) {
+  for (const image of document.images) {
+    const rect = image.getBoundingClientRect();
+    const visible = rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth;
+    if (visible) void translateImage(image, force);
+  }
+}
+
+function scheduleScan() {
+  if (scanScheduled) return;
+  scanScheduled = true;
+  requestAnimationFrame(() => {
+    scanScheduled = false;
+    if (settings.autoTranslate) scanVisible();
+  });
+}
+
+function updateOverlayPositions() {
+  for (const overlay of controllers.values()) overlay.updatePosition();
+  requestAnimationFrame(updateOverlayPositions);
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "PIXIV_AT_TRANSLATE_VISIBLE") {
+    scanVisible(true);
+    sendResponse({ ok: true });
+  } else if (message?.type === "PIXIV_AT_SETTINGS_CHANGED") {
+    settings = { ...settings, ...message.settings };
+    controllers.forEach((overlay) => overlay.updatePosition());
+    if (settings.autoTranslate) scheduleScan();
+    sendResponse({ ok: true });
+  }
+});
+
+const observer = new MutationObserver(scheduleScan);
+observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset"] });
+addEventListener("scroll", scheduleScan, { passive: true });
+addEventListener("resize", scheduleScan, { passive: true });
+
+void chrome.storage.local.get(DEFAULT_SETTINGS).then((saved) => {
+  settings = saved;
+  if (settings.autoTranslate) scheduleScan();
+  updateOverlayPositions();
+});
+

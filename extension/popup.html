@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pixiv AutoTranslate</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <span class="eyebrow">LOCAL PIPELINE</span>
+        <h1>Pixiv AutoTranslate</h1>
+        <p>Skeleton mode uses mock OCR and translation.</p>
+      </header>
+
+      <label class="field">
+        <span>Backend URL</span>
+        <input id="backendUrl" type="url" spellcheck="false" />
+      </label>
+
+      <label class="switch-row">
+        <span><strong>Auto-translate</strong><small>Process artwork as it enters view</small></span>
+        <input id="autoTranslate" type="checkbox" />
+      </label>
+
+      <label class="switch-row">
+        <span><strong>Show overlays</strong><small>Toggle without requesting again</small></span>
+        <input id="showTranslations" type="checkbox" />
+      </label>
+
+      <button id="translateVisible" type="button">Translate visible artwork</button>
+      <output id="status" aria-live="polite"></output>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>
+
