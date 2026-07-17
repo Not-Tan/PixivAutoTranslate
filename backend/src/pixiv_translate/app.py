@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from collections.abc import AsyncIterator
+
+from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+
+from .jobs import JobStore
+from .models import JobAccepted, JobSnapshot, JobStage
+from .pipeline import TranslationPipeline
+
+
+MAX_IMAGE_BYTES = int(os.getenv("PIXIV_AT_MAX_IMAGE_MB", "25")) * 1024 * 1024
+
+app = FastAPI(
+    title="Pixiv AutoTranslate Backend",
+    version="0.1.0",
+    description="Local staged translation pipeline skeleton.",
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+store = JobStore()
+pipeline = TranslationPipeline()
+active_tasks: set[asyncio.Task] = set()
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok", "provider": os.getenv("PIXIV_AT_PROVIDER", "mock")}
+
+
+@app.post("/v1/jobs", response_model=JobAccepted, status_code=status.HTTP_202_ACCEPTED)
+async def create_job(
+    request: Request,
+    source_url: str | None = Query(default=None, max_length=4096),
+) -> JobAccepted:
+    content_type = request.headers.get("content-type", "")
+    if not (content_type.startswith("image/") or content_type == "application/octet-stream"):
+        raise HTTPException(status_code=415, detail="Request body must contain image bytes.")
+
+    image_bytes = await request.body()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="Image body is empty.")
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds the configured size limit.")
+
+    job = store.create()
+    task = asyncio.create_task(_run_job(job.id, image_bytes, source_url))
+    active_tasks.add(task)
+    task.add_done_callback(active_tasks.discard)
+    return JobAccepted(
+        id=job.id,
+        status_url=f"/v1/jobs/{job.id}",
+        events_url=f"/v1/jobs/{job.id}/events",
+    )
+
+
+@app.get("/v1/jobs/{job_id}", response_model=JobSnapshot)
+async def get_job(job_id: str) -> JobSnapshot:
+    snapshot = store.snapshot(job_id)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return snapshot
+
+
+@app.get("/v1/jobs/{job_id}/events")
+async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
+    if store.get(job_id) is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+
+    async def events() -> AsyncIterator[str]:
+        cursor = 0
+        while True:
+            if await request.is_disconnected():
+                break
+            job = store.get(job_id)
+            if job is None:
+                break
+
+            for event in job.events[cursor:]:
+                cursor += 1
+                data = json.dumps(event.model_dump(mode="json"), ensure_ascii=False)
+                yield f"id: {event.sequence}\nevent: {event.stage.value}\ndata: {data}\n\n"
+
+            if job.stage in {JobStage.COMPLETED, JobStage.FAILED} and cursor >= len(job.events):
+                break
+            await asyncio.sleep(0.15)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+async def _run_job(job_id: str, image_bytes: bytes, source_url: str | None) -> None:
+    async def progress(stage: JobStage, message: str, value: float, payload: dict | None) -> None:
+        store.add_event(job_id, stage, message, value, payload)
+
+    try:
+        result = await pipeline.process(image_bytes, source_url, progress)
+        job = store.get(job_id)
+        if job is None:
+            return
+        job.result = result
+        store.add_event(
+            job_id,
+            JobStage.COMPLETED,
+            "Translation overlay is ready",
+            1.0,
+            {"result": result.model_dump(mode="json")},
+        )
+    except Exception as exc:
+        job = store.get(job_id)
+        if job is None:
+            return
+        job.error = str(exc)
+        store.add_event(job_id, JobStage.FAILED, str(exc), 1.0)
+

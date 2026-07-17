@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+
+class JobStage(StrEnum):
+    QUEUED = "queued"
+    DETECTING = "detecting"
+    RECOGNIZING = "recognizing"
+    TRANSLATING = "translating"
+    INPAINTING = "inpainting"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class BoundingBox(BaseModel):
+    """A rectangle normalized against the source image dimensions."""
+
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
+    width: float = Field(gt=0, le=1)
+    height: float = Field(gt=0, le=1)
+
+    @model_validator(mode="after")
+    def stays_inside_image(self) -> BoundingBox:
+        if self.x + self.width > 1 or self.y + self.height > 1:
+            raise ValueError("Bounding box must stay within normalized image bounds.")
+        return self
+
+
+class TextRegion(BaseModel):
+    id: str
+    bbox: BoundingBox
+    source_text: str
+    translated_text: str
+    confidence: float = Field(ge=0, le=1)
+    orientation: Literal["vertical", "horizontal", "unknown"] = "unknown"
+
+
+class TranslationResult(BaseModel):
+    image_width: int = Field(gt=0)
+    image_height: int = Field(gt=0)
+    source_url: str | None = None
+    regions: list[TextRegion]
+
+
+class JobEvent(BaseModel):
+    sequence: int
+    stage: JobStage
+    message: str
+    progress: float = Field(ge=0, le=1)
+    payload: dict[str, Any] | None = None
+
+
+class JobAccepted(BaseModel):
+    id: str
+    status_url: str
+    events_url: str
+
+
+class JobSnapshot(BaseModel):
+    id: str
+    stage: JobStage
+    result: TranslationResult | None = None
+    error: str | None = None
