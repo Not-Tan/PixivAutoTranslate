@@ -70,6 +70,35 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([region.source_text for region in result.regions], ["right", "left"])
 
+    def test_pipeline_keeps_adjacent_horizontal_fragments_left_to_right(self) -> None:
+        regions = [
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.72, y=0.1, width=0.18, height=0.12),
+                source_text="right bubble",
+                confidence=0.9,
+                orientation="horizontal",
+            ),
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.1, y=0.1, width=0.12, height=0.12),
+                source_text="first fragment",
+                confidence=0.9,
+                orientation="unknown",
+            ),
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.23, y=0.1, width=0.22, height=0.12),
+                source_text="second fragment",
+                confidence=0.9,
+                orientation="horizontal",
+            ),
+        ]
+
+        ordered = TranslationPipeline._japanese_reading_order(regions)
+
+        self.assertEqual(
+            [region.source_text for region in ordered],
+            ["right bubble", "first fragment", "second fragment"],
+        )
+
     def test_paddle_payload_is_normalized_without_loading_models(self) -> None:
         regions = PaddleOcrExtractor.parse_payloads(
             [

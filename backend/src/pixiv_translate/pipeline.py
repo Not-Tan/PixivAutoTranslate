@@ -79,6 +79,47 @@ class TranslationPipeline:
 
     @staticmethod
     def _japanese_reading_order(regions: list[RecognizedRegion]) -> list[RecognizedRegion]:
-        # Coarse row grouping, followed by right-to-left ordering within a row.
-        return sorted(regions, key=lambda region: (round(region.bbox.y / 0.12), -region.bbox.x))
+        rows: dict[int, list[RecognizedRegion]] = {}
+        for region in regions:
+            rows.setdefault(round(region.bbox.y / 0.12), []).append(region)
 
+        ordered: list[RecognizedRegion] = []
+        for row_number in sorted(rows):
+            ordered.extend(TranslationPipeline._order_row(rows[row_number]))
+        return ordered
+
+    @staticmethod
+    def _order_row(regions: list[RecognizedRegion]) -> list[RecognizedRegion]:
+        """Order manga bubbles right-to-left but adjacent line fragments left-to-right."""
+        clusters: list[list[RecognizedRegion]] = []
+        for region in sorted(regions, key=lambda item: item.bbox.x):
+            if clusters and TranslationPipeline._are_horizontal_neighbors(
+                clusters[-1][-1], region
+            ):
+                clusters[-1].append(region)
+            else:
+                clusters.append([region])
+
+        clusters.sort(
+            key=lambda cluster: max(item.bbox.x + item.bbox.width for item in cluster),
+            reverse=True,
+        )
+        return [region for cluster in clusters for region in cluster]
+
+    @staticmethod
+    def _are_horizontal_neighbors(
+        left: RecognizedRegion,
+        right: RecognizedRegion,
+    ) -> bool:
+        if left.orientation == "vertical" or right.orientation == "vertical":
+            return False
+
+        left_bottom = left.bbox.y + left.bbox.height
+        right_bottom = right.bbox.y + right.bbox.height
+        overlap = min(left_bottom, right_bottom) - max(left.bbox.y, right.bbox.y)
+        if overlap < min(left.bbox.height, right.bbox.height) * 0.5:
+            return False
+
+        gap = right.bbox.x - (left.bbox.x + left.bbox.width)
+        max_gap = max(0.02, min(left.bbox.width, right.bbox.width) * 0.2)
+        return gap <= max_gap
