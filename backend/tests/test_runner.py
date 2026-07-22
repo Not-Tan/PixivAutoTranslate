@@ -24,7 +24,7 @@ class FakePipeline:
         self.max_active = 0
 
     async def cache_identity(self):
-        return "translategemma:4b@fake-digest"
+        return "translategemma:12b-it-q4_K_M@fake-digest"
 
     async def process(
         self,
@@ -39,7 +39,7 @@ class FakePipeline:
         await asyncio.sleep(0.02)
         self.active -= 1
         result = result_for(source_url)
-        result.translation_model = "translategemma:4b"
+        result.translation_model = "translategemma:12b-it-q4_K_M"
         result.diagnostics.image_download_ms = image_download_ms
         return result
 
