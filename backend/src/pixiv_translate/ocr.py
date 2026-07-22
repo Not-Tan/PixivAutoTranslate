@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import json
+import math
 import os
 import threading
 from collections.abc import Mapping
@@ -27,6 +27,12 @@ class RecognizedRegion:
     source_segments: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class DetectedRegion:
+    bbox: BoundingBox
+    confidence: float
+
+
 @dataclass
 class OcrTimings:
     model_load_ms: float = 0.0
@@ -34,6 +40,9 @@ class OcrTimings:
     recognition_ms: float | None = None
     other_ms: float = 0.0
     total_ms: float = 0.0
+    detection_input_width: int | None = None
+    detection_input_height: int | None = None
+    recognition_crops: int = 0
 
 
 @dataclass(frozen=True)
@@ -45,16 +54,21 @@ class OcrExtraction:
 class TextExtractor(Protocol):
     async def extract(self, image: Image.Image) -> OcrExtraction: ...
 
+    async def prewarm(self) -> None: ...
+
 
 class MockTextExtractor:
     """Returns one visible region while a real OCR provider is not configured."""
+
+    async def prewarm(self) -> None:
+        return None
 
     async def extract(self, image: Image.Image) -> OcrExtraction:
         return OcrExtraction(
             regions=[
                 RecognizedRegion(
                     bbox=BoundingBox(x=0.18, y=0.16, width=0.64, height=0.20),
-                    source_text="\u30c7\u30e2\u30c6\u30ad\u30b9\u30c8",
+                    source_text="デモテキスト",
                     confidence=0.99,
                     orientation="vertical",
                 )
@@ -63,82 +77,133 @@ class MockTextExtractor:
         )
 
 
-_active_ocr_timings: contextvars.ContextVar[OcrTimings | None] = contextvars.ContextVar(
-    "active_ocr_timings", default=None
-)
-
-
-class _TimedModel:
-    """Measure a PaddleX model iterator while preserving the wrapped interface."""
-
-    def __init__(self, model, timing_field: str) -> None:
-        self._model = model
-        self._timing_field = timing_field
-
-    def __getattr__(self, name: str):
-        return getattr(self._model, name)
-
-    def __call__(self, *args, **kwargs):
-        timings = _active_ocr_timings.get()
-        if timings is None:
-            return self._model(*args, **kwargs)
-
-        started = perf_counter()
-        try:
-            values = self._model(*args, **kwargs)
-        except Exception:
-            self._record(timings, perf_counter() - started)
-            raise
-
-        def measured_values():
-            try:
-                yield from values
-            finally:
-                self._record(timings, perf_counter() - started)
-
-        return measured_values()
-
-    def _record(self, timings: OcrTimings, elapsed_seconds: float) -> None:
-        current = getattr(timings, self._timing_field) or 0.0
-        setattr(timings, self._timing_field, current + elapsed_seconds * 1000)
-
-
 class PaddleOcrExtractor:
-    """Lazy, CPU-safe adapter for PaddleOCR's combined detection/OCR pipeline."""
+    """Two-stage PaddleOCR adapter optimized for large manga artwork."""
 
-    def __init__(self, device: str = "cpu", model_cache_dir: str | None = None) -> None:
+    DETECTION_MODEL = "PP-OCRv5_mobile_det"
+    RECOGNITION_MODEL = "PP-OCRv5_mobile_rec"
+
+    def __init__(
+        self,
+        device: str = "cpu",
+        model_cache_dir: str | None = None,
+        detection_max_side: int = 1920,
+        recognition_batch_size: int = 8,
+    ) -> None:
+        if detection_max_side < 1:
+            raise ValueError("detection_max_side must be positive.")
+        if recognition_batch_size < 1:
+            raise ValueError("recognition_batch_size must be positive.")
         self.device = device
         self.model_cache_dir = model_cache_dir
-        self._engine = None
-        self._engine_lock = threading.Lock()
+        self.detection_max_side = detection_max_side
+        self.recognition_batch_size = recognition_batch_size
+        self._detector = None
+        self._recognizer = None
+        self._model_lock = threading.Lock()
+        self._inference_lock = threading.Lock()
+        self._warmed = False
+
+    async def prewarm(self) -> None:
+        await asyncio.to_thread(self._prewarm_sync)
 
     async def extract(self, image: Image.Image) -> OcrExtraction:
         return await asyncio.to_thread(self._extract_sync, image.copy())
 
+    def _prewarm_sync(self) -> None:
+        with self._inference_lock:
+            if self._warmed:
+                return
+            try:
+                import numpy as np
+            except ImportError as exc:
+                raise RuntimeError(
+                    "PaddleOCR dependencies are missing. Install the backend with "
+                    "the local-ocr extra."
+                ) from exc
+
+            detector, recognizer = self._get_models()
+            detection_sample = np.asarray(
+                Image.new("RGB", (256, 256), "white")
+            )
+            recognition_sample = np.asarray(
+                Image.new("RGB", (128, 48), "white")
+            )
+            list(
+                detector.predict(
+                    input=detection_sample,
+                    batch_size=1,
+                    limit_side_len=self.detection_max_side,
+                    limit_type="max",
+                )
+            )
+            list(recognizer.predict(input=[recognition_sample], batch_size=1))
+            self._warmed = True
+
     def _extract_sync(self, image: Image.Image) -> OcrExtraction:
+        with self._inference_lock:
+            return self._extract_locked(image)
+
+    def _extract_locked(self, image: Image.Image) -> OcrExtraction:
         total_started = perf_counter()
         timings = OcrTimings()
         try:
             import numpy as np
         except ImportError as exc:
             raise RuntimeError(
-                "PaddleOCR dependencies are missing. Install the backend with the local-ocr extra."
+                "PaddleOCR dependencies are missing. Install the backend with "
+                "the local-ocr extra."
             ) from exc
 
-        engine_was_loaded = self._engine is not None
+        models_were_loaded = self._detector is not None and self._recognizer is not None
         model_load_started = perf_counter()
-        engine = self._get_engine()
-        if not engine_was_loaded:
+        detector, recognizer = self._get_models()
+        if not models_were_loaded:
             timings.model_load_ms = (perf_counter() - model_load_started) * 1000
 
-        token = _active_ocr_timings.set(timings)
-        try:
-            results = engine.predict(np.asarray(image.convert("RGB")))
-        finally:
-            _active_ocr_timings.reset(token)
+        rgb_image = image.convert("RGB")
+        detection_image = self._resize_for_detection(
+            rgb_image, self.detection_max_side
+        )
+        timings.detection_input_width, timings.detection_input_height = (
+            detection_image.size
+        )
 
-        payloads = [self._json_payload(result) for result in results]
-        regions = self.parse_payloads(payloads, image.size)
+        detection_started = perf_counter()
+        detection_results = list(
+            detector.predict(
+                input=np.asarray(detection_image),
+                batch_size=1,
+                limit_side_len=self.detection_max_side,
+                limit_type="max",
+            )
+        )
+        timings.detection_ms = (perf_counter() - detection_started) * 1000
+        detection_payloads = [
+            self._json_payload(result) for result in detection_results
+        ]
+        detected = self.parse_detection_payloads(
+            detection_payloads, detection_image.size
+        )
+        crops = [self._crop_region(rgb_image, region.bbox) for region in detected]
+        timings.recognition_crops = len(crops)
+
+        recognized: list[RecognizedRegion] = []
+        recognition_started = perf_counter()
+        if crops:
+            recognition_results = list(
+                recognizer.predict(
+                    input=[np.asarray(crop) for crop in crops],
+                    batch_size=min(self.recognition_batch_size, len(crops)),
+                )
+            )
+            recognition_payloads = [
+                self._json_payload(result) for result in recognition_results
+            ]
+            recognized = self.parse_recognition_payloads(
+                recognition_payloads, detected
+            )
+        timings.recognition_ms = (perf_counter() - recognition_started) * 1000
         timings.total_ms = (perf_counter() - total_started) * 1000
         measured_ms = (
             timings.model_load_ms
@@ -146,55 +211,62 @@ class PaddleOcrExtractor:
             + (timings.recognition_ms or 0.0)
         )
         timings.other_ms = max(0.0, timings.total_ms - measured_ms)
-        return OcrExtraction(regions=regions, timings=timings)
+        return OcrExtraction(regions=recognized, timings=timings)
 
-    def _get_engine(self):
-        if self._engine is not None:
-            return self._engine
-        with self._engine_lock:
-            if self._engine is not None:
-                return self._engine
+    def _get_models(self):
+        if self._detector is not None and self._recognizer is not None:
+            return self._detector, self._recognizer
+        with self._model_lock:
+            if self._detector is not None and self._recognizer is not None:
+                return self._detector, self._recognizer
             try:
                 if self.model_cache_dir:
-                    os.environ.setdefault("PADDLE_PDX_CACHE_HOME", self.model_cache_dir)
-                from paddleocr import PaddleOCR
+                    os.environ.setdefault(
+                        "PADDLE_PDX_CACHE_HOME", self.model_cache_dir
+                    )
+                from paddleocr import TextDetection, TextRecognition
             except ImportError as exc:
                 raise RuntimeError(
-                    "PaddleOCR is not installed. Run: python -m pip install -e \".[local-ocr]\""
+                    "PaddleOCR is not installed. Run: python -m pip install -e "
+                    '".[local-ocr]"'
                 ) from exc
 
-            self._engine = PaddleOCR(
-                text_detection_model_name="PP-OCRv5_mobile_det",
-                text_recognition_model_name="PP-OCRv5_mobile_rec",
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                use_textline_orientation=False,
+            detector = TextDetection(
+                model_name=self.DETECTION_MODEL,
+                device=self.device,
+                engine="onnxruntime",
+                limit_side_len=self.detection_max_side,
+                limit_type="max",
+            )
+            recognizer = TextRecognition(
+                model_name=self.RECOGNITION_MODEL,
                 device=self.device,
                 engine="onnxruntime",
             )
-            self._instrument_stage_models(self._engine)
-            return self._engine
+            self._detector = detector
+            self._recognizer = recognizer
+            return detector, recognizer
 
     @staticmethod
-    def _instrument_stage_models(engine) -> bool:
-        """Wrap PaddleX's internal detector/recognizer when the installed API exposes them."""
-        paddlex_pipeline = getattr(engine, "paddlex_pipeline", None)
-        if paddlex_pipeline is None:
-            return False
-        pipeline = getattr(paddlex_pipeline, "_pipeline", paddlex_pipeline)
-        if not hasattr(pipeline, "text_det_model") or not hasattr(
-            pipeline, "text_rec_model"
-        ):
-            return False
-        if not isinstance(pipeline.text_det_model, _TimedModel):
-            pipeline.text_det_model = _TimedModel(
-                pipeline.text_det_model, "detection_ms"
-            )
-        if not isinstance(pipeline.text_rec_model, _TimedModel):
-            pipeline.text_rec_model = _TimedModel(
-                pipeline.text_rec_model, "recognition_ms"
-            )
-        return True
+    def _resize_for_detection(image: Image.Image, max_side: int) -> Image.Image:
+        longest_side = max(image.size)
+        if longest_side <= max_side:
+            return image.copy()
+        scale = max_side / longest_side
+        resized = tuple(max(1, round(side * scale)) for side in image.size)
+        return image.resize(resized, Image.Resampling.LANCZOS)
+
+    @staticmethod
+    def _crop_region(image: Image.Image, bbox: BoundingBox) -> Image.Image:
+        width, height = image.size
+        left = max(0, math.floor(bbox.x * width))
+        top = max(0, math.floor(bbox.y * height))
+        right = min(width, math.ceil((bbox.x + bbox.width) * width))
+        bottom = min(height, math.ceil((bbox.y + bbox.height) * height))
+        crop = image.crop((left, top, max(left + 1, right), max(top + 1, bottom)))
+        if bbox.height > bbox.width * 1.35:
+            crop = crop.transpose(Image.Transpose.ROTATE_90)
+        return crop
 
     @staticmethod
     def _json_payload(result) -> Mapping:
@@ -208,20 +280,80 @@ class PaddleOcrExtractor:
         return payload
 
     @classmethod
+    def parse_detection_payloads(
+        cls,
+        payloads: list[Mapping],
+        image_size: tuple[int, int],
+    ) -> list[DetectedRegion]:
+        image_width, image_height = image_size
+        detected: list[DetectedRegion] = []
+        for payload in payloads:
+            data = payload.get("res", payload)
+            polygons = list(data.get("dt_polys", []))
+            scores = list(data.get("dt_scores", []))
+            for index, polygon in enumerate(polygons):
+                points = [list(point) for point in polygon]
+                if len(points) < 3 or any(len(point) < 2 for point in points):
+                    continue
+                xs = [float(point[0]) for point in points]
+                ys = [float(point[1]) for point in points]
+                normalized = cls._normalize_box(
+                    [min(xs), min(ys), max(xs), max(ys)],
+                    image_width,
+                    image_height,
+                )
+                if normalized is None:
+                    continue
+                confidence = float(scores[index]) if index < len(scores) else 0.5
+                detected.append(
+                    DetectedRegion(
+                        bbox=normalized,
+                        confidence=min(1.0, max(0.0, confidence)),
+                    )
+                )
+        return detected
+
+    @classmethod
+    def parse_recognition_payloads(
+        cls,
+        payloads: list[Mapping],
+        detected: list[DetectedRegion],
+    ) -> list[RecognizedRegion]:
+        recognized: list[RecognizedRegion] = []
+        for payload, detection in zip(payloads, detected):
+            data = payload.get("res", payload)
+            clean_text = str(data.get("rec_text", "")).strip()
+            if not clean_text:
+                continue
+            score = float(data.get("rec_score", 0.5))
+            confidence = min(
+                detection.confidence,
+                min(1.0, max(0.0, score)),
+            )
+            recognized.append(
+                RecognizedRegion(
+                    bbox=detection.bbox,
+                    source_text=clean_text,
+                    confidence=confidence,
+                    orientation=cls._orientation(detection.bbox),
+                )
+            )
+        return recognized
+
+    @classmethod
     def parse_payloads(
         cls,
         payloads: list[Mapping],
         image_size: tuple[int, int],
     ) -> list[RecognizedRegion]:
+        """Parse legacy combined-pipeline payloads for compatibility and tests."""
         image_width, image_height = image_size
         recognized: list[RecognizedRegion] = []
-
         for payload in payloads:
             data = payload.get("res", payload)
             texts = list(data.get("rec_texts", []))
             scores = list(data.get("rec_scores", []))
             boxes = list(data.get("rec_boxes", []))
-
             for index, text in enumerate(texts):
                 clean_text = str(text).strip()
                 if not clean_text or index >= len(boxes):
@@ -233,12 +365,11 @@ class PaddleOcrExtractor:
                 if normalized is None:
                     continue
                 confidence = float(scores[index]) if index < len(scores) else 0.5
-                confidence = min(1.0, max(0.0, confidence))
                 recognized.append(
                     RecognizedRegion(
                         bbox=normalized,
                         source_text=clean_text,
-                        confidence=confidence,
+                        confidence=min(1.0, max(0.0, confidence)),
                         orientation=cls._orientation(normalized),
                     )
                 )
