@@ -45,11 +45,16 @@ class TextRegion(BaseModel):
 class PerformanceDiagnostics(BaseModel):
     """Wall-clock and provider-reported durations, expressed in milliseconds."""
 
+    cache_hit: bool = False
+    cache_lookup_ms: float | None = Field(default=None, ge=0)
     image_download_ms: float | None = Field(default=None, ge=0)
     image_decode_ms: float | None = Field(default=None, ge=0)
     ocr_model_load_ms: float | None = Field(default=None, ge=0)
     ocr_detection_ms: float | None = Field(default=None, ge=0)
+    ocr_detection_input_width: int | None = Field(default=None, gt=0)
+    ocr_detection_input_height: int | None = Field(default=None, gt=0)
     ocr_recognition_ms: float | None = Field(default=None, ge=0)
+    ocr_recognition_crops: int | None = Field(default=None, ge=0)
     ocr_other_ms: float | None = Field(default=None, ge=0)
     ocr_total_ms: float | None = Field(default=None, ge=0)
     translation_total_ms: float | None = Field(default=None, ge=0)
