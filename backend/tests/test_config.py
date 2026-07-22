@@ -21,18 +21,24 @@ class SettingsTest(unittest.TestCase):
         self.assertIsNone(settings.typesetting_font_path)
         self.assertEqual(settings.inpaint_radius, 3)
         self.assertEqual(settings.ollama_keep_alive, "30m")
+        self.assertEqual(settings.ollama_fast_model, "qwen2.5:1.5b-instruct-q4_K_M")
+        self.assertEqual(settings.ollama_quality_model, "translategemma:4b")
         self.assertEqual(settings.result_cache_dir, ".cache/results")
         self.assertEqual(settings.log_dir, ".cache/logs")
         self.assertEqual(settings.job_timeout_seconds, 600)
 
-    def test_ollama_requires_model_name(self) -> None:
+    def test_legacy_ollama_model_configures_quality_mode(self) -> None:
         with patch.dict(
             os.environ,
-            {"PIXIV_AT_TRANSLATOR_PROVIDER": "ollama"},
+            {
+                "PIXIV_AT_TRANSLATOR_PROVIDER": "ollama",
+                "PIXIV_AT_OLLAMA_MODEL": "legacy-quality",
+            },
             clear=True,
         ):
-            with self.assertRaisesRegex(ValueError, "OLLAMA_MODEL"):
-                Settings.from_env()
+            settings = Settings.from_env()
+        self.assertEqual(settings.ollama_quality_model, "legacy-quality")
+        self.assertEqual(settings.ollama_fast_model, "qwen2.5:1.5b-instruct-q4_K_M")
 
     def test_invalid_manga_ocr_boolean_is_rejected(self) -> None:
         with patch.dict(
