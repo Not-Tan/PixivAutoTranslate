@@ -11,6 +11,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from .glossary import TranslationGlossary
+
 
 @dataclass(frozen=True)
 class TranslationTimings:
@@ -59,7 +61,7 @@ class MockTranslator:
 
 
 class OllamaTranslator:
-    """Translate Japanese manga through a single local TranslateGemma model."""
+    """Translate Japanese manga through one glossary-aware TranslateGemma model."""
 
     CONTEXT = 2048
     _MARKER = re.compile(r"(?ms)^\[(\d+)]\s*(.*?)(?=^\[\d+]|\Z)")
@@ -76,6 +78,7 @@ class OllamaTranslator:
         base_url: str = "http://127.0.0.1:11434",
         timeout_seconds: float = 120,
         keep_alive: str = "30m",
+        glossary: TranslationGlossary | None = None,
     ) -> None:
         parsed = urlparse(base_url)
         if parsed.scheme != "http" or parsed.hostname not in {
@@ -84,7 +87,9 @@ class OllamaTranslator:
             "::1",
         }:
             raise ValueError("Ollama URL must be an HTTP loopback address.")
-        self.model = (quality_model or model or "translategemma:4b").strip()
+        self.model = (
+            quality_model or model or "translategemma:12b-it-q4_K_M"
+        ).strip()
         if not self.model:
             raise ValueError("TranslateGemma model name is required.")
         if not keep_alive.strip():
@@ -93,6 +98,7 @@ class OllamaTranslator:
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
         self.keep_alive = keep_alive.strip()
+        self.glossary = glossary or TranslationGlossary()
         self._digest: str | None = None
 
     async def prewarm(self) -> None:
@@ -106,7 +112,7 @@ class OllamaTranslator:
                 f'Ollama model "{self.model}" is not installed. '
                 f"Run: ollama pull {self.model}"
             )
-        return f"{self.model}@{self._digest}"
+        return f"{self.model}@{self._digest}|glossary:{self.glossary.digest}"
 
     async def translate(self, ordered_text: list[str]) -> TranslationOutput:
         if not ordered_text:
@@ -115,7 +121,7 @@ class OllamaTranslator:
                 texts=[],
                 timings=TranslationTimings(
                     model=self.model,
-                    model_digest=identity.rsplit("@", 1)[-1],
+                    model_digest=identity.rsplit("@", 1)[-1].split("|", 1)[0],
                 ),
             )
 
@@ -210,7 +216,8 @@ class OllamaTranslator:
         repair: bool = False,
     ) -> dict:
         marked = "\n".join(
-            f"[{identifier}] {text}" for identifier, text in indexed_text
+            f"[{identifier}] {self.glossary.normalize_source(text)}"
+            for identifier, text in indexed_text
         )
         target_code = (
             "en"
@@ -222,6 +229,9 @@ class OllamaTranslator:
             if repair
             else ""
         )
+        glossary_block = self.glossary.prompt_block(
+            text for _identifier, text in indexed_text
+        )
         prompt = (
             f"You are a professional Japanese (ja) to {self.target_language} "
             f"({target_code}) translator. {completeness}Translate every numbered "
@@ -231,7 +241,9 @@ class OllamaTranslator:
             "phonetically. Preserve each [number] marker exactly once and place its "
             f"complete {self.target_language} translation after it. "
             f"Produce only the marked {self.target_language} translations, without "
-            "explanations or commentary. Please translate the following Japanese "
+            "explanations or commentary. "
+            f"{glossary_block}"
+            "Please translate the following Japanese "
             f"text into {self.target_language}:\n\n\n{marked}"
         )
         return {
@@ -280,9 +292,8 @@ class OllamaTranslator:
             )
         return by_id
 
-    @classmethod
     def _deficient_ids(
-        cls,
+        self,
         translated: dict[int, str],
         source_text: list[str],
         expected_ids: list[int],
@@ -290,16 +301,17 @@ class OllamaTranslator:
         deficient: list[int] = []
         for identifier in expected_ids:
             text = translated.get(identifier, "").strip()
-            japanese_count = len(cls._JAPANESE.findall(source_text[identifier]))
+            japanese_count = len(self._JAPANESE.findall(source_text[identifier]))
             minimum_words = max(1, japanese_count // 5)
             word_count = len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", text))
             if (
                 not text
-                or cls._JAPANESE.search(text)
-                or cls._TOFU.search(text)
-                or not cls._ENGLISH_TOKEN.search(text)
-                or cls._contains_non_latin_letters(text)
+                or self._JAPANESE.search(text)
+                or self._TOFU.search(text)
+                or not self._ENGLISH_TOKEN.search(text)
+                or self._contains_non_latin_letters(text)
                 or word_count < minimum_words
+                or self.glossary.missing_targets(source_text[identifier], text)
             ):
                 deficient.append(identifier)
         return deficient
