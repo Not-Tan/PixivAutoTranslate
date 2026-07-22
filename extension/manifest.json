@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pixiv AutoTranslate",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Cleans and typesets Pixiv artwork with a local translation pipeline.",
   "permissions": [
     "activeTab",
@@ -26,7 +26,6 @@
     {
       "matches": ["https://www.pixiv.net/*"],
       "js": [
-        "translation-mode.js",
         "text-fit.js",
         "raster-loader.js",
         "job-watcher.js",
