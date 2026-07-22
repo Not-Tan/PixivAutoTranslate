@@ -34,7 +34,14 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.regions[0].source_text, "\u30c7\u30e2\u30c6\u30ad\u30b9\u30c8")
         self.assertIsNotNone(result.diagnostics.backend_pipeline_ms)
         self.assertEqual(result.diagnostics.ocr_detection_ms, None)
-        self.assertLessEqual(result.regions[0].bbox.x + result.regions[0].bbox.width, 1)
+        self.assertLessEqual(
+            result.regions[0].overlay_bbox.x + result.regions[0].overlay_bbox.width,
+            1,
+        )
+        serialized_region = result.model_dump()["regions"][0]
+        self.assertIn("source_bbox", serialized_region)
+        self.assertIn("overlay_bbox", serialized_region)
+        self.assertNotIn("bbox", serialized_region)
         self.assertEqual(
             [stage for stage, _ in events],
             [
@@ -248,9 +255,68 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
             ["right column", "left column"],
         )
         self.assertEqual(result.regions[0].translated_text, "one translated paragraph")
+        self.assertAlmostEqual(result.regions[0].source_bbox.x, 0.13)
+        self.assertAlmostEqual(result.regions[0].source_bbox.width, 0.09)
+        self.assertGreater(
+            result.regions[0].overlay_bbox.width,
+            result.regions[0].source_bbox.width,
+        )
+        self.assertGreaterEqual(result.regions[0].overlay_bbox.x, 0)
+        self.assertLessEqual(
+            result.regions[0].overlay_bbox.x
+            + result.regions[0].overlay_bbox.width,
+            1,
+        )
         self.assertEqual(recognition_payload["region_count"], 2)
         self.assertEqual(recognition_payload["block_count"], 1)
         self.assertEqual(len(recognition_payload["recognized_text"]), 2)
+
+    def test_vertical_overlay_expands_around_source_center(self) -> None:
+        region = RecognizedRegion(
+            bbox=BoundingBox(x=0.4, y=0.1, width=0.08, height=0.6),
+            source_text="vertical",
+            confidence=0.9,
+            orientation="vertical",
+        )
+
+        overlay = TranslationPipeline._overlay_bbox(region)
+
+        self.assertAlmostEqual(overlay.width, 0.33)
+        self.assertAlmostEqual(overlay.x, 0.275)
+        self.assertEqual(overlay.y, region.bbox.y)
+        self.assertEqual(overlay.height, region.bbox.height)
+
+    def test_vertical_overlay_clamps_to_both_image_edges(self) -> None:
+        left_region = RecognizedRegion(
+            bbox=BoundingBox(x=0.01, y=0.1, width=0.04, height=0.8),
+            source_text="left edge",
+            confidence=0.9,
+            orientation="vertical",
+        )
+        right_region = RecognizedRegion(
+            bbox=BoundingBox(x=0.94, y=0.1, width=0.04, height=0.8),
+            source_text="right edge",
+            confidence=0.9,
+            orientation="vertical",
+        )
+
+        left_overlay = TranslationPipeline._overlay_bbox(left_region)
+        right_overlay = TranslationPipeline._overlay_bbox(right_region)
+
+        self.assertEqual(left_overlay.x, 0)
+        self.assertAlmostEqual(right_overlay.x + right_overlay.width, 1)
+
+    def test_horizontal_overlay_keeps_exact_source_box(self) -> None:
+        region = RecognizedRegion(
+            bbox=BoundingBox(x=0.2, y=0.3, width=0.4, height=0.1),
+            source_text="horizontal",
+            confidence=0.9,
+            orientation="horizontal",
+        )
+
+        overlay = TranslationPipeline._overlay_bbox(region)
+
+        self.assertEqual(overlay, region.bbox)
 
     def test_paddle_payload_is_normalized_without_loading_models(self) -> None:
         regions = PaddleOcrExtractor.parse_payloads(
