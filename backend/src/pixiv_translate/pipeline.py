@@ -32,6 +32,25 @@ class TranslationPipeline:
         self.extractor = extractor or MockTextExtractor()
         self.translator = translator or MockTranslator()
 
+    async def prewarm(self) -> dict[str, str]:
+        """Load provider models before the first artwork request."""
+        status: dict[str, str] = {}
+        for name, provider in (
+            ("ocr", self.extractor),
+            ("translator", self.translator),
+        ):
+            prewarm = getattr(provider, "prewarm", None)
+            if prewarm is None:
+                status[name] = "not-supported"
+                continue
+            try:
+                await prewarm()
+            except Exception as exc:
+                status[name] = f"failed: {exc}"
+            else:
+                status[name] = "ready"
+        return status
+
     async def process(
         self,
         image_bytes: bytes,
@@ -66,7 +85,10 @@ class TranslationPipeline:
                 "ocr_timings_ms": {
                     "model_load": extraction.timings.model_load_ms,
                     "detection": extraction.timings.detection_ms,
+                    "detection_input_width": extraction.timings.detection_input_width,
+                    "detection_input_height": extraction.timings.detection_input_height,
                     "recognition": extraction.timings.recognition_ms,
+                    "recognition_crops": extraction.timings.recognition_crops,
                     "other": extraction.timings.other_ms,
                     "total": extraction.timings.total_ms,
                 },
@@ -130,7 +152,10 @@ class TranslationPipeline:
             image_decode_ms=image_decode_ms,
             ocr_model_load_ms=extraction.timings.model_load_ms,
             ocr_detection_ms=extraction.timings.detection_ms,
+            ocr_detection_input_width=extraction.timings.detection_input_width,
+            ocr_detection_input_height=extraction.timings.detection_input_height,
             ocr_recognition_ms=extraction.timings.recognition_ms,
+            ocr_recognition_crops=extraction.timings.recognition_crops,
             ocr_other_ms=extraction.timings.other_ms,
             ocr_total_ms=extraction.timings.total_ms,
             translation_total_ms=translation.timings.total_ms,
