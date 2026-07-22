@@ -50,7 +50,7 @@ Each completed job returns the original image dimensions and ordered regions:
   "image_width": 1200,
   "image_height": 1800,
   "source_url": "https://i.pximg.net/...",
-  "translation_model": "translategemma:4b",
+  "translation_model": "translategemma:12b-it-q4_K_M",
   "rendered_image_available": true,
   "regions": [
     {
@@ -101,7 +101,7 @@ Each completed job returns the original image dimensions and ordered regions:
     "ollama_model_load_ms": 2.1,
     "ollama_prompt_eval_ms": 124.6,
     "ollama_eval_ms": 7888.1,
-    "translation_model": "translategemma:4b",
+    "translation_model": "translategemma:12b-it-q4_K_M",
     "translation_repair_count": 0,
     "translation_prompt_tokens": 184,
     "translation_output_tokens": 71,
@@ -136,11 +136,12 @@ cores. Side-by-side columns merge only when their signatures agree; stacked
 fragments additionally require a gap no greater than 2% of image height,
 confident signatures, and cosine similarity of at least `0.78`.
 
-When enabled, Manga OCR is a selective second recognition stage, not a second
-detector. PaddleOCR still detects and recognizes every line quickly; the pipeline
-first merges those lines into complete blocks, then selects only blocks below
-`0.55` Paddle confidence, below `0.75` Japanese density, or with substantial
-Latin/digit corruption. Vertical orientation alone is not evidence. Manga OCR sees an
+When enabled, Manga OCR is a verification stage, not a second detector.
+PaddleOCR still detects and recognizes every line quickly; the pipeline first
+merges those lines into complete blocks, then selects blocks below `0.55` Paddle
+confidence, below `0.75` Japanese density, with an embedded ASCII letter/digit,
+or with a one-edit katakana near-match from the terminology glossary. Up to four
+suspicious blocks can be verified per page. Vertical orientation alone is not evidence. Manga OCR sees an
 expanded original-resolution block crop in its natural orientation. Accepted
 output replaces `source_text`, sets `recognition_provider` to `mangaocr`, and
 keeps the Paddle strings in `source_segments` for diagnosis. Replacement requires
@@ -186,7 +187,7 @@ recognizer calls are timed independently, while resize, crop, postprocessing, an
 payload conversion are reported as `ocr_other_ms`.
 
 The application lifespan prewarms both Paddle OCR modules, the optional Manga
-OCR model, and TranslateGemma with the same chat context/options used for
+OCR model, and TranslateGemma 12B Q4 with the same chat context/options used for
 inference. Translation and preload
 requests include a configurable 30-minute `keep_alive`. Ollama's nanosecond
 duration fields are converted to milliseconds and reported alongside wall-clock
@@ -220,13 +221,15 @@ models lazily:
 - `paddleocr` runs the PP-OCRv5 mobile detector and server recognizer through
   ONNX Runtime, converts boxes to normalized coordinates, and keeps inference off
   the async server loop.
-- Optional `mangaocr` refinement re-recognizes only low-confidence,
-  low-Japanese-density, or substantially corrupted block crops, preserves
+- Optional `mangaocr` verification re-recognizes low-confidence,
+  low-Japanese-density, embedded-ASCII, or glossary-near-matched block crops, preserves
   Paddle text for diagnostics, and safely falls back on missing/suspicious
   output.
 - `mock` translation returns a clearly marked placeholder.
-- `ollama` sends every page region through TranslateGemma's single-user,
-  numbered-marker template, validates exact IDs and English completeness, and
+- `ollama` sends every page region through TranslateGemma 12B's single-user,
+  numbered-marker template, deterministically normalizes one-edit katakana
+  glossary near-matches without changing retained OCR diagnostics, injects
+  relevant terminology, validates exact IDs, glossary spellings, and English completeness, and
   retries deficient regions once before failing clearly.
 - Optional `cleanup` uses NumPy/Pillow for analysis and an isolated, bounded
   OpenCV subprocess for Telea inpainting, never loading OpenCV into PaddleOCR's
