@@ -1,6 +1,6 @@
 # Pixiv AutoTranslate
 
-An end-to-end skeleton for the in-browser manga translation system described in
+An end-to-end local implementation of the in-browser manga translation system described in
 `Pixiv Image Translation Program.pdf`.
 
 The repository uses replaceable AI stages. It starts in a zero-download mock mode,
@@ -74,15 +74,23 @@ PIXIV_AT_MODEL_CACHE_DIR=.models
 PIXIV_AT_OCR_DETECTION_MAX_SIDE=1920
 PIXIV_AT_OCR_RECOGNITION_BATCH_SIZE=8
 PIXIV_AT_TRANSLATOR_PROVIDER=ollama
-PIXIV_AT_OLLAMA_MODEL=your-installed-model-name
+PIXIV_AT_OLLAMA_FAST_MODEL=qwen2.5:1.5b-instruct-q4_K_M
+PIXIV_AT_OLLAMA_QUALITY_MODEL=translategemma:4b
 PIXIV_AT_OLLAMA_KEEP_ALIVE=30m
 PIXIV_AT_RESULT_CACHE_DIR=.cache/results
 PIXIV_AT_JOB_TIMEOUT_SECONDS=600
 PIXIV_AT_LOG_DIR=.cache/logs
 ```
 
-Install Ollama, pull a translation-capable model of your choice, then start both
-Ollama and the backend:
+Install Ollama, pull the default 986 MB Fast model, and optionally pull the
+larger Quality model:
+
+```powershell
+ollama pull qwen2.5:1.5b-instruct-q4_K_M
+ollama pull translategemma:4b
+```
+
+Then start Ollama and the backend:
 
 ```powershell
 uvicorn pixiv_translate.app:app --app-dir src --reload --env-file .env
@@ -111,15 +119,18 @@ PIXIV_AT_MANGA_OCR_CONFIDENCE_THRESHOLD=0.78
 PIXIV_AT_MANGA_OCR_PADDING_RATIO=0.01
 ```
 
-After PaddleOCR lines are merged, Manga OCR re-recognizes only vertical blocks
-or blocks below the configured Paddle confidence threshold. It receives the
+After PaddleOCR lines are merged, Manga OCR re-recognizes only blocks below
+`0.55` confidence, below `0.75` Japanese-character density, or containing
+substantial Latin/digit corruption. Vertical orientation alone does not trigger
+the specialist model. Manga OCR receives the
 complete original-resolution block crop without rotation, preserving multi-line
-and vertical context. A Manga OCR result is accepted only when it contains
-Japanese text; missing models, inference errors, or suspicious non-Japanese
-output fall back to the original Paddle text without failing the job. A
-high-confidence Japanese Paddle result is also retained when the two recognizers
-substantially disagree, preventing the specialist pass from regressing clean
-printed text.
+and vertical context. Manga OCR output must contain multiple Japanese characters
+and have enough Japanese density. If Paddle found no Japanese, its original
+detection/recognition confidence must also be credible before Manga OCR may
+replace it. Missing models, weak evidence, inference errors, or suspicious output
+fall back to the Paddle text without failing the job. A high-confidence Japanese
+Paddle result is retained when the two recognizers substantially disagree,
+preventing the specialist pass from regressing clean printed text.
 
 The first enablement downloads an additional model of roughly 400 MB. It is
 prewarmed at backend startup and stored under `.models/huggingface`; CPU
@@ -136,18 +147,26 @@ PIXIV_AT_TYPESETTING_FONT_PATH=C:\Windows\Fonts\arial.ttf
 PIXIV_AT_INPAINT_RADIUS=3
 ```
 
-`PIXIV_AT_INPAINT_RADIUS` is retained as a backward-compatible setting name; it
-now controls glyph-mask expansion and does not invoke an inpainting engine.
-
 The renderer searches around each OCR block for a light connected speech-bubble
-interior or the long dark borders of a narration panel. It builds a local
-contrast mask for the Japanese glyphs, expands the mask to include anti-aliased
-edges, and replaces only those masked pixels with the detected container color.
-English is word-wrapped and fitted into the container with a real TrueType font.
-If no safe container can be established, it uses the wider `overlay_bbox` and an
-opaque rounded cover instead of modifying detailed artwork. Cleanup intentionally
-uses bounded Pillow/NumPy operations rather than OpenCV native workers so it can
-run safely alongside PaddleOCR on Windows.
+interior or the long dark borders of a narration panel. Variance, saturation,
+edge density, and boundary checks prevent textured artwork from becoming a false
+bubble. For free-floating outlined text, white glyph cores and their local
+black/purple strokes form a conservative mask. OpenCV Telea inpainting runs in a
+single isolated subprocess with a two-second deadline, keeping native OpenCV
+separate from PaddleOCR on Windows. An unsafe mask or worker failure retains the
+artwork and draws compact outlined English without an opaque rectangle. The
+free-floating typeset area is edge-anchored and capped at 18% of image area and
+58% of image height.
+
+### Fast and Quality translation
+
+The popup defaults to **Fast**, which sends one page-level structured request to
+`qwen2.5:1.5b-instruct-q4_K_M` with a 2048-token context and per-region word
+budgets. Fast is prewarmed at startup with the same chat format and options used
+for inference. **Quality** uses `translategemma:4b` only when selected and follows
+TranslateGemma's required single-user Japanese-to-English template. Both paths
+validate every region ID before attaching any translation; malformed or missing
+IDs fail the job instead of shifting text into the wrong box.
 
 Completed jobs expose a PNG at `/v1/jobs/{id}/rendered`. The extension displays
 that PNG over the original Pixiv image, so **Show translations** still toggles the
@@ -165,6 +184,11 @@ configuration problems can still be inspected.
 
 - Large artwork is resized so its longest detection side is 1920 pixels by
   default. Detected coordinates stay normalized against the full image.
+- If an image produces at most twelve detections, two selective overlapping
+  left/right tile passes run at a 1600-pixel longest side. Results from all
+  passes are mapped back to the full image and deduplicated before recognition,
+  improving outlined manga text without multiplying detector work on normal
+  pages.
 - Recognition receives only padded text-region crops from the original image;
   vertical crops are rotated for the recognizer and processed in batches of 8.
 - Ollama translation and preload requests use `keep_alive: "30m"`, avoiding the
@@ -174,7 +198,9 @@ configuration problems can still be inspected.
 - Completed results and their rendered PNGs are cached together under
   `.cache/results` by SHA-256 content hash, with image-URL aliases in memory.
   The disk namespace includes the OCR and translation configuration so changing
-  providers or models does not reuse an incompatible result.
+  providers, models, or the capture algorithm does not reuse an incompatible
+  result. Capture changes therefore bypass older bad entries without deleting
+  the cache directory.
 
 Submitting the same artwork again restores its PNG directly without repeating
 OCR, translation, cleanup, or typesetting. Restart the backend after changing
@@ -182,12 +208,15 @@ any performance setting.
 
 ## Deterministic job completion
 
-Extension and backend version `0.2.0` use job protocol `2`. The extension polls
+Backend and extension `0.3.0` use job protocol `2`. The extension polls
 the authoritative job snapshot immediately and every 750 milliseconds; each
 request is aborted after three seconds. Five consecutive request failures become
 an explicit backend-unreachable error. A cache hit may therefore be `completed`
 on the very first poll. Only the newest job for an image is allowed to update its
-overlay, and polling is cancelled when that image disappears.
+overlay, and polling is cancelled when that image disappears or the Pixiv route
+changes. Auto-translation waits briefly for Pixiv's reader layout to settle and
+rejects artwork elements covered by a foreground reader image, preventing a
+translated base-page image from appearing behind `#1`, `#2`, and later pages.
 
 Every snapshot includes `message`, `progress`, `revision`, and `updated_at`.
 Backend work has a 600-second watchdog, so a hung provider becomes a `failed`
@@ -210,8 +239,11 @@ Run the build-free extension tests with Node.js:
 
 ```powershell
 node extension/test/job-watcher.test.js
+node extension/test/image-visibility.test.js
 node extension/test/raster-loader.test.js
 node extension/test/text-fit.test.js
+node extension/test/translation-mode.test.js
+node extension/test/popup-mode.test.js
 ```
 
 ## Translation diagnostics
@@ -219,17 +251,23 @@ node extension/test/text-fit.test.js
 Every completed real or mock job records cache status and millisecond timings for
 cache lookup, image download, image decoding, OCR model loading, detection,
 recognition, OCR overhead, Manga OCR model loading/inference,
-translation, Ollama model loading/prompt evaluation/generation, and the complete
+translation mode/model/digest, prompt/output token counts, generation throughput,
+Ollama model loading/prompt evaluation/generation, and the complete
 backend pipeline. Raster jobs additionally time bubble detection, mask creation,
-cleanup, typesetting, and PNG encoding. Diagnostics also expose the resized detector dimensions and
-number of recognition crops, Manga OCR selected/refined/fallback counts, and the
-recognition provider used for each final block. The completed result retains each
+cleanup, typesetting, and PNG encoding. Diagnostics also expose the resized
+detector dimensions, number of detection passes, number of recognition crops,
+Manga OCR selected/refined/fallback counts, and the recognition provider used
+for each final block. The completed result retains each
 exact Paddle source segment, final recognized source string, confidence,
 orientation, paired translation, detected bubble box, cleanup mode, mask size,
 and fitted font size.
 
-Tiny, isolated, low-confidence non-Japanese boxes are discarded after OCR
-refinement so detector noise is not translated into visible cleanup patches.
+Tiny or weakly supported OCR boxes are discarded after refinement so detector
+noise and Manga OCR hallucinations are not translated into visible cleanup
+patches. Vertical grouping also caps a block's union width, preventing a chain of
+nearby columns from absorbing unrelated text across the image. Neighboring
+columns also need matching HSV ink signatures, so black- and purple-outlined
+dialogue remains in separate contextual blocks.
 
 Rotating structured logs are written under `.cache/logs/backend.log`. They record
 job ID, snapshot revision, stage transitions, cache status, terminal outcome,
