@@ -12,6 +12,7 @@ class JobRecord:
     stage: JobStage = JobStage.QUEUED
     events: list[JobEvent] = field(default_factory=list)
     result: TranslationResult | None = None
+    rendered_image: bytes | None = None
     error: str | None = None
 
 
@@ -55,4 +56,3 @@ class JobStore:
         if job is None:
             return None
         return JobSnapshot(id=job.id, stage=job.stage, result=job.result, error=job.error)
-
