@@ -14,7 +14,7 @@ function response(payload, status = 200) {
 
 function job(id = "job") {
   return {
-    protocol_version: 2,
+    protocol_version: 3,
     status_url: `/v1/jobs/${id}`,
     rendered_url: `/v1/jobs/${id}/rendered`,
   };
@@ -22,7 +22,7 @@ function job(id = "job") {
 
 function snapshot(stage, revision, extra = {}) {
   return {
-    protocol_version: 2,
+    protocol_version: 3,
     id: "job",
     stage,
     message: stage,
