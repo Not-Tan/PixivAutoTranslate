@@ -21,7 +21,7 @@ class CacheEntry:
 class ResultCache:
     """Memory-backed and disk-persisted completed translation results."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, directory: str | Path, namespace: str = "default") -> None:
         self.directory = Path(directory)
@@ -77,11 +77,16 @@ class ResultCache:
             if source_url:
                 self._by_url[source_url] = entry
 
-    def _cache_path(self, content_hash: str) -> Path:
-        scoped_hash = hashlib.sha256(
+    def _cache_stem(self, content_hash: str) -> str:
+        return hashlib.sha256(
             f"{self.namespace}\0{content_hash}".encode("utf-8")
         ).hexdigest()
-        return self.directory / f"{scoped_hash}.json"
+
+    def _cache_path(self, content_hash: str) -> Path:
+        return self.directory / f"{self._cache_stem(content_hash)}.json"
+
+    def _artifact_path(self, content_hash: str) -> Path:
+        return self.directory / f"{self._cache_stem(content_hash)}.png"
 
     def _read_entry(self, content_hash: str) -> CacheEntry | None:
         try:
@@ -95,6 +100,14 @@ class ResultCache:
             ):
                 return None
             result = TranslationResult.model_validate(payload.get("result"))
+            if result.rendered_image_available:
+                expected_bytes = payload.get("rendered_image_bytes")
+                if not isinstance(expected_bytes, int) or expected_bytes <= 0:
+                    return None
+                rendered_image = self._artifact_path(content_hash).read_bytes()
+                if len(rendered_image) != expected_bytes:
+                    return None
+                result._rendered_image_bytes = rendered_image
             return CacheEntry(
                 content_hash=content_hash,
                 source_url=payload.get("source_url"),
@@ -106,15 +119,26 @@ class ResultCache:
     def _write_entry(self, entry: CacheEntry) -> bool:
         path = self._cache_path(entry.content_hash)
         temporary = path.with_suffix(f".{uuid4().hex}.tmp")
+        rendered_image = entry.result._rendered_image_bytes
+        artifact_path = self._artifact_path(entry.content_hash)
+        artifact_temporary = artifact_path.with_suffix(f".{uuid4().hex}.tmp")
+        if entry.result.rendered_image_available and not rendered_image:
+            return False
         payload = {
             "schema_version": self.SCHEMA_VERSION,
             "namespace": self.namespace,
             "content_hash": entry.content_hash,
             "source_url": entry.source_url,
             "result": entry.result.model_dump(mode="json"),
+            "rendered_image_bytes": (
+                len(rendered_image) if rendered_image is not None else None
+            ),
         }
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
+            if rendered_image is not None:
+                artifact_temporary.write_bytes(rendered_image)
+                os.replace(artifact_temporary, artifact_path)
             temporary.write_text(
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
                 encoding="utf-8",
@@ -123,4 +147,9 @@ class ResultCache:
             return True
         except OSError:
             return False
-
+        finally:
+            for unfinished in (temporary, artifact_temporary):
+                try:
+                    unfinished.unlink(missing_ok=True)
+                except OSError:
+                    pass

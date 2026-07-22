@@ -80,6 +80,40 @@ class ResultCacheTest(unittest.TestCase):
             self.assertIsNotNone(cached)
             self.assertEqual(cached.image_width, 100)
 
+    def test_disk_cache_restores_the_rendered_png(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResultCache(directory, namespace="rendered-test")
+            content_hash = cache.hash_content(b"rendered image")
+            original = result_for("https://i.pximg.net/rendered.png")
+            original.rendered_image_available = True
+            original._rendered_image_bytes = b"\x89PNG\r\n\x1a\nrendered"
+
+            self.assertTrue(cache.put(content_hash, original.source_url, original))
+
+            reloaded = ResultCache(directory, namespace="rendered-test")
+            cached = reloaded.get(content_hash, original.source_url)
+
+            self.assertIsNotNone(cached)
+            self.assertTrue(cached.rendered_image_available)
+            self.assertEqual(
+                cached._rendered_image_bytes,
+                b"\x89PNG\r\n\x1a\nrendered",
+            )
+
+    def test_missing_rendered_png_invalidates_the_cache_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResultCache(directory, namespace="missing-artifact-test")
+            content_hash = cache.hash_content(b"rendered image")
+            original = result_for(None)
+            original.rendered_image_available = True
+            original._rendered_image_bytes = b"\x89PNG\r\n\x1a\nrendered"
+            self.assertTrue(cache.put(content_hash, None, original))
+            next(cache.directory.glob("*.png")).unlink()
+
+            reloaded = ResultCache(directory, namespace="missing-artifact-test")
+
+            self.assertIsNone(reloaded.get(content_hash, None))
+
 
 class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):
     async def test_completed_result_is_reused_without_running_pipeline(self) -> None:
@@ -113,7 +147,7 @@ class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pipeline.calls, 2)
             self.assertEqual(pipeline.max_active, 1)
 
-    async def test_disk_cached_translation_rebuilds_only_the_raster(self) -> None:
+    async def test_disk_cached_translation_restores_the_raster(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             first_pipeline = FakeRenderedPipeline()
             first_runner = TranslationRunner(
@@ -133,8 +167,8 @@ class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(outcome.cache_hit)
             self.assertEqual(cached_pipeline.calls, 0)
-            self.assertEqual(cached_pipeline.render_calls, 1)
-            self.assertEqual(outcome.rendered_image_bytes, b"rebuilt-png")
+            self.assertEqual(cached_pipeline.render_calls, 0)
+            self.assertEqual(outcome.rendered_image_bytes, b"fresh-png")
 
 
 if __name__ == "__main__":
