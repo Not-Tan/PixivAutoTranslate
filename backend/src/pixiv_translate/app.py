@@ -4,24 +4,56 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
+from .cache import ResultCache
 from .config import Settings
 from .factory import build_pipeline
 from .jobs import JobStore
 from .models import JobAccepted, JobSnapshot, JobStage
+from .runner import TranslationRunner
 
 
 settings = Settings.from_env()
 MAX_IMAGE_BYTES = settings.max_image_mb * 1024 * 1024
+store = JobStore()
+pipeline = build_pipeline(settings)
+diagnostics_logger = logging.getLogger("uvicorn.error")
+active_tasks: set[asyncio.Task] = set()
+prewarm_status: dict[str, str] = {"ocr": "pending", "translator": "pending"}
+
+cache_namespace = json.dumps(
+    {
+        "ocr_provider": settings.ocr_provider,
+        "ocr_detection_max_side": settings.ocr_detection_max_side,
+        "translator_provider": settings.translator_provider,
+        "target_language": settings.target_language,
+        "ollama_model": settings.ollama_model,
+    },
+    sort_keys=True,
+)
+result_cache = ResultCache(settings.result_cache_dir, namespace=cache_namespace)
+runner = TranslationRunner(pipeline, result_cache)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    prewarm_status.update(await pipeline.prewarm())
+    diagnostics_logger.info(
+        "PIXIV_AT_PREWARM %s", json.dumps(prewarm_status, ensure_ascii=False)
+    )
+    yield
+
 
 app = FastAPI(
     title="Pixiv AutoTranslate Backend",
     version="0.1.0",
     description="Local staged translation pipeline skeleton.",
+    lifespan=lifespan,
 )
 app.add_middleware(
     CORSMiddleware,
@@ -31,18 +63,15 @@ app.add_middleware(
     allow_headers=["Content-Type"],
 )
 
-store = JobStore()
-pipeline = build_pipeline(settings)
-active_tasks: set[asyncio.Task] = set()
-diagnostics_logger = logging.getLogger("uvicorn.error")
-
 
 @app.get("/health")
-async def health() -> dict[str, str]:
+async def health() -> dict[str, object]:
     return {
         "status": "ok",
         "ocr_provider": settings.ocr_provider,
         "translator_provider": settings.translator_provider,
+        "prewarm": prewarm_status,
+        "processing_limit": 1,
     }
 
 
@@ -131,12 +160,13 @@ async def _run_job(
             )
 
     try:
-        result = await pipeline.process(
+        outcome = await runner.process(
             image_bytes,
             source_url,
             progress,
             image_download_ms=download_ms,
         )
+        result = outcome.result
         job = store.get(job_id)
         if job is None:
             return
@@ -147,6 +177,8 @@ async def _run_job(
                 {
                     "job_id": job_id,
                     "source_url": result.source_url,
+                    "content_hash": outcome.content_hash,
+                    "cache_hit": outcome.cache_hit,
                     "timings_ms": result.diagnostics.model_dump(exclude_none=True),
                     "regions": [
                         {
@@ -168,7 +200,11 @@ async def _run_job(
         store.add_event(
             job_id,
             JobStage.COMPLETED,
-            "Translation overlay is ready",
+            (
+                "Cached translation overlay is ready"
+                if outcome.cache_hit
+                else "Translation overlay is ready"
+            ),
             1.0,
             {"result": result.model_dump(mode="json")},
         )
