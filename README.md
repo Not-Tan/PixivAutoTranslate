@@ -10,7 +10,8 @@ through a local Ollama server.
 ## What is included
 
 - `extension/`: a build-free Manifest V3 extension for Pixiv.
-- `backend/`: a local FastAPI service with job progress over Server-Sent Events.
+- `backend/`: a local FastAPI service with protocol-v2 job snapshots and a
+  backward-compatible Server-Sent Events diagnostic stream.
 - `docs/architecture.md`: component boundaries and the real-model integration
   points.
 
@@ -18,8 +19,8 @@ The extension observes dynamically inserted Pixiv images, asks its service worke
 to retrieve the image, submits the bytes to the local API, and renders normalized
 translation regions as either a cleaned/typeset raster or non-destructive DOM
 overlays. The API runs a configurable staged pipeline matching the report:
-detection, reading-order analysis, OCR, contextual translation, text masking,
-inpainting, and typesetting.
+detection, reading-order analysis, OCR, contextual translation, safe text
+masking, and typesetting.
 
 Overlay text is fitted to each display box at runtime. The renderer keeps words
 intact, selects the largest readable font that fits, and recalculates the layout
@@ -76,6 +77,8 @@ PIXIV_AT_TRANSLATOR_PROVIDER=ollama
 PIXIV_AT_OLLAMA_MODEL=your-installed-model-name
 PIXIV_AT_OLLAMA_KEEP_ALIVE=30m
 PIXIV_AT_RESULT_CACHE_DIR=.cache/results
+PIXIV_AT_JOB_TIMEOUT_SECONDS=600
+PIXIV_AT_LOG_DIR=.cache/logs
 ```
 
 Install Ollama, pull a translation-capable model of your choice, then start both
@@ -133,18 +136,24 @@ PIXIV_AT_TYPESETTING_FONT_PATH=C:\Windows\Fonts\arial.ttf
 PIXIV_AT_INPAINT_RADIUS=3
 ```
 
+`PIXIV_AT_INPAINT_RADIUS` is retained as a backward-compatible setting name; it
+now controls glyph-mask expansion and does not invoke an inpainting engine.
+
 The renderer searches around each OCR block for a light connected speech-bubble
 interior or the long dark borders of a narration panel. It builds a local
 contrast mask for the Japanese glyphs, expands the mask to include anti-aliased
-edges, and uses OpenCV Telea inpainting to reconstruct the background. English
-is word-wrapped and fitted into the detected container with a real TrueType
-font. If no safe container can be established, it uses the wider `overlay_bbox`
-and an opaque rounded cover instead of inpainting arbitrary artwork.
+edges, and replaces only those masked pixels with the detected container color.
+English is word-wrapped and fitted into the container with a real TrueType font.
+If no safe container can be established, it uses the wider `overlay_bbox` and an
+opaque rounded cover instead of modifying detailed artwork. Cleanup intentionally
+uses bounded Pillow/NumPy operations rather than OpenCV native workers so it can
+run safely alongside PaddleOCR on Windows.
 
 Completed jobs expose a PNG at `/v1/jobs/{id}/rendered`. The extension displays
 that PNG over the original Pixiv image, so **Show translations** still toggles the
 result instantly. If raster loading fails or rendering is disabled, the existing
-DOM overlays remain the fallback.
+DOM overlays remain the fallback and a small warning identifies the degraded
+display mode. PNG download and decoding share a ten-second timeout.
 
 The backend prewarms the configured PaddleOCR modules, optional Manga OCR
 refiner, and Ollama during application startup, so `Application startup complete`
@@ -162,20 +171,47 @@ configuration problems can still be inspected.
   normal five-minute inactive unload during a reading session.
 - One expensive image pipeline runs at a time. Additional auto-translate jobs
   remain queued instead of competing for CPU and memory.
-- Completed results are cached under `.cache/results` by SHA-256 content hash,
-  with image-URL aliases in memory. The disk namespace includes the OCR and
-  translation configuration so changing providers or models does not reuse an
-  incompatible result.
+- Completed results and their rendered PNGs are cached together under
+  `.cache/results` by SHA-256 content hash, with image-URL aliases in memory.
+  The disk namespace includes the OCR and translation configuration so changing
+  providers or models does not reuse an incompatible result.
 
-Submitting the same artwork again reuses cached OCR and translation. A missing
-PNG is rebuilt from those cached regions without repeating either model stage.
-Restart the backend after changing any performance setting.
+Submitting the same artwork again restores its PNG directly without repeating
+OCR, translation, cleanup, or typesetting. Restart the backend after changing
+any performance setting.
+
+## Deterministic job completion
+
+Extension and backend version `0.2.0` use job protocol `2`. The extension polls
+the authoritative job snapshot immediately and every 750 milliseconds; each
+request is aborted after three seconds. Five consecutive request failures become
+an explicit backend-unreachable error. A cache hit may therefore be `completed`
+on the very first poll. Only the newest job for an image is allowed to update its
+overlay, and polling is cancelled when that image disappears.
+
+Every snapshot includes `message`, `progress`, `revision`, and `updated_at`.
+Backend work has a 600-second watchdog, so a hung provider becomes a `failed`
+snapshot rather than a permanent percentage. The backend attaches the result
+and PNG before publishing `completed`; diagnostic formatting and log writes run
+afterward outside the API event loop.
+
+After updating, restart the backend, reload the unpacked extension, and fully
+refresh open Pixiv tabs. The popup shows the installed extension and protocol
+versions; a mismatch reports those same restart/reload instructions.
 
 ### 3. Run the backend test
 
 ```powershell
 $env:PYTHONPATH = "backend/src"
 python -m unittest discover backend/tests -v
+```
+
+Run the build-free extension tests with Node.js:
+
+```powershell
+node extension/test/job-watcher.test.js
+node extension/test/raster-loader.test.js
+node extension/test/text-fit.test.js
 ```
 
 ## Translation diagnostics
@@ -195,11 +231,12 @@ and fitted font size.
 Tiny, isolated, low-confidence non-Japanese boxes are discarded after OCR
 refinement so detector noise is not translated into visible cleanup patches.
 
-The backend prints `PIXIV_AT_OCR` as soon as recognition finishes, so source text
-survives even when translation fails, followed by one `PIXIV_AT_DIAGNOSTICS` JSON
-object per completed job. The same data is available in Chrome DevTools: open the
-Pixiv page's **Console** and expand the `[Pixiv AutoTranslate]` groups to see timing
-and OCR/translation tables. Use the source-versus-translation table to determine
+Rotating structured logs are written under `.cache/logs/backend.log`. They record
+job ID, snapshot revision, stage transitions, cache status, terminal outcome,
+exceptions, and post-completion diagnostics without storing image bytes. The
+same recognition data is available in Chrome DevTools: open the Pixiv page's
+**Console** and expand the `[Pixiv AutoTranslate]` groups to see timing and
+OCR/translation tables. Use the source-versus-translation table to determine
 whether a bad result began in OCR or translation.
 
 ## Safety and scope
