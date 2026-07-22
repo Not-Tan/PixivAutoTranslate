@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import re
 from io import BytesIO
 from time import perf_counter
 from typing import Awaitable, Callable
@@ -15,6 +17,7 @@ from .models import (
 )
 from .ocr import MockTextExtractor, RecognizedRegion, TextExtractor
 from .refiners import BlockRefiner, RefinementTimings
+from .rendering import RasterRenderer, RasterTimings
 from .translators import MockTranslator, Translator
 
 
@@ -24,16 +27,19 @@ ProgressCallback = Callable[[JobStage, str, float, dict | None], Awaitable[None]
 class TranslationPipeline:
     VERTICAL_OVERLAY_ASPECT_RATIO = 0.55
     MAX_VERTICAL_OVERLAY_WIDTH = 0.48
+    _JAPANESE_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
 
     def __init__(
         self,
         extractor: TextExtractor | None = None,
         translator: Translator | None = None,
         block_refiner: BlockRefiner | None = None,
+        renderer: RasterRenderer | None = None,
     ) -> None:
         self.extractor = extractor or MockTextExtractor()
         self.translator = translator or MockTranslator()
         self.block_refiner = block_refiner
+        self.renderer = renderer
 
     async def prewarm(self) -> dict[str, str]:
         """Load provider models before the first artwork request."""
@@ -86,6 +92,9 @@ class TranslationPipeline:
             refinement = await self.block_refiner.refine(image, ordered)
             ordered = refinement.regions
             refinement_timings = refinement.timings
+        block_count_before_filter = len(ordered)
+        ordered = [region for region in ordered if self._keep_text_block(region)]
+        filtered_blocks = block_count_before_filter - len(ordered)
 
         await on_progress(
             JobStage.RECOGNIZING,
@@ -98,6 +107,7 @@ class TranslationPipeline:
             {
                 "region_count": len(raw_regions),
                 "block_count": len(ordered),
+                "filtered_block_count": filtered_blocks,
                 "ocr_timings_ms": {
                     "model_load": extraction.timings.model_load_ms,
                     "detection": extraction.timings.detection_ms,
@@ -155,13 +165,6 @@ class TranslationPipeline:
         if len(translation.texts) != len(ordered):
             raise ValueError("Translator returned a different number of regions.")
 
-        await on_progress(
-            JobStage.INPAINTING,
-            "Preparing non-destructive client overlays",
-            0.85,
-            {"mode": "dom-overlay"},
-        )
-
         result_regions = [
             TextRegion(
                 id=f"region-{index + 1}",
@@ -180,6 +183,29 @@ class TranslationPipeline:
                 zip(ordered, translation.texts, strict=True)
             )
         ]
+        await on_progress(
+            JobStage.INPAINTING,
+            (
+                "Detecting text containers, cleaning Japanese glyphs, and "
+                "typesetting English"
+                if self.renderer is not None
+                else "Preparing non-destructive client overlays"
+            ),
+            0.85,
+            {"mode": "raster" if self.renderer is not None else "dom-overlay"},
+        )
+        raster_timings = RasterTimings()
+        rendered_image: bytes | None = None
+        if self.renderer is not None:
+            rasterization = await asyncio.to_thread(
+                self.renderer.render,
+                image.copy(),
+                result_regions,
+            )
+            result_regions = rasterization.regions
+            raster_timings = rasterization.timings
+            rendered_image = rasterization.image_bytes
+
         diagnostics = PerformanceDiagnostics(
             image_download_ms=image_download_ms,
             image_decode_ms=image_decode_ms,
@@ -189,6 +215,7 @@ class TranslationPipeline:
             ocr_detection_input_height=extraction.timings.detection_input_height,
             ocr_recognition_ms=extraction.timings.recognition_ms,
             ocr_recognition_crops=extraction.timings.recognition_crops,
+            ocr_filtered_blocks=filtered_blocks,
             ocr_other_ms=extraction.timings.other_ms,
             ocr_total_ms=extraction.timings.total_ms,
             manga_ocr_model_load_ms=refinement_timings.model_load_ms,
@@ -203,15 +230,66 @@ class TranslationPipeline:
             ollama_model_load_ms=translation.timings.model_load_ms,
             ollama_prompt_eval_ms=translation.timings.prompt_eval_ms,
             ollama_eval_ms=translation.timings.eval_ms,
+            bubble_detection_ms=(
+                raster_timings.bubble_detection_ms if self.renderer else None
+            ),
+            text_mask_ms=raster_timings.text_mask_ms if self.renderer else None,
+            cleanup_ms=raster_timings.cleanup_ms if self.renderer else None,
+            typesetting_ms=(raster_timings.typesetting_ms if self.renderer else None),
+            raster_encoding_ms=(raster_timings.encoding_ms if self.renderer else None),
+            raster_total_ms=raster_timings.total_ms if self.renderer else None,
+            rendered_image_bytes=(len(rendered_image) if rendered_image else None),
             backend_pipeline_ms=(perf_counter() - pipeline_started) * 1000,
         )
-        return TranslationResult(
+        result = TranslationResult(
             image_width=image.width,
             image_height=image.height,
             source_url=source_url,
             regions=result_regions,
+            rendered_image_available=rendered_image is not None,
             diagnostics=diagnostics,
         )
+        result._rendered_image_bytes = rendered_image
+        return result
+
+    @classmethod
+    def _keep_text_block(cls, region: RecognizedRegion) -> bool:
+        if cls._JAPANESE_TEXT.search(region.source_text):
+            return True
+        compact = "".join(region.source_text.split())
+        is_tiny = region.bbox.width * region.bbox.height < 0.005
+        return not (len(compact) <= 2 and region.confidence < 0.7 and is_tiny)
+
+    async def render_cached(
+        self,
+        image_bytes: bytes,
+        result: TranslationResult,
+    ) -> bytes | None:
+        """Rebuild a raster artifact without repeating OCR or translation."""
+        if self.renderer is None:
+            return None
+        try:
+            image = Image.open(BytesIO(image_bytes)).convert("RGB")
+        except (UnidentifiedImageError, OSError) as exc:
+            raise ValueError("The cached source is not a supported image.") from exc
+        rasterization = await asyncio.to_thread(
+            self.renderer.render,
+            image,
+            result.regions,
+        )
+        result.regions = rasterization.regions
+        result.rendered_image_available = True
+        result._rendered_image_bytes = rasterization.image_bytes
+        result.diagnostics.bubble_detection_ms = (
+            rasterization.timings.bubble_detection_ms
+        )
+        result.diagnostics.text_mask_ms = rasterization.timings.text_mask_ms
+        result.diagnostics.cleanup_ms = rasterization.timings.cleanup_ms
+        result.diagnostics.typesetting_ms = rasterization.timings.typesetting_ms
+        result.diagnostics.raster_encoding_ms = rasterization.timings.encoding_ms
+        result.diagnostics.raster_total_ms = rasterization.timings.total_ms
+        result.diagnostics.rendered_image_bytes = len(rasterization.image_bytes)
+        return rasterization.image_bytes
 
     @classmethod
     def _group_vertical_text_blocks(
