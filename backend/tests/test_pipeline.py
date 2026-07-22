@@ -2,10 +2,12 @@ import unittest
 from dataclasses import replace
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageDraw
+import numpy as np
 
 from pixiv_translate.models import BoundingBox, JobStage
 from pixiv_translate.ocr import (
+    DetectedRegion,
     OcrExtraction,
     OcrTimings,
     PaddleOcrExtractor,
@@ -15,6 +17,25 @@ from pixiv_translate.pipeline import TranslationPipeline
 from pixiv_translate.refiners import BlockRefinement, RefinementTimings
 from pixiv_translate.rendering import RasterRenderer
 from pixiv_translate.translators import TranslationOutput, TranslationTimings
+
+
+def outlined_image_bytes(
+    boxes: list[BoundingBox],
+    size: tuple[int, int] = (200, 300),
+) -> bytes:
+    image = Image.new("RGB", size, (70, 125, 65))
+    draw = ImageDraw.Draw(image)
+    for box in boxes:
+        left = round(box.x * size[0])
+        right = round((box.x + box.width) * size[0])
+        top = round(box.y * size[1])
+        bottom = round((box.y + box.height) * size[1])
+        for glyph_top in range(top + 2, bottom - 5, 10):
+            draw.rectangle((left, glyph_top, right, glyph_top + 7), fill=(20, 20, 24))
+            draw.rectangle((left + 2, glyph_top + 2, right - 2, glyph_top + 5), fill="white")
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
 
 
 class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
@@ -74,7 +95,10 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result._rendered_image_bytes.startswith(b"\x89PNG"))
         self.assertGreater(result.diagnostics.rendered_image_bytes, 0)
         self.assertIsNotNone(result.regions[0].bubble_bbox)
-        self.assertIn(result.regions[0].cleanup_mode, {"masked", "covered"})
+        self.assertIn(
+            result.regions[0].cleanup_mode,
+            {"masked", "none", "inpainted_outline", "outlined_overlay"},
+        )
         self.assertEqual(inpainting_payloads, [{"mode": "raster"}])
 
     def test_tiny_or_weak_ocr_noise_is_filtered(self) -> None:
@@ -272,6 +296,70 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    def test_style_aware_grouping_separates_black_and_purple_dialogue(self) -> None:
+        image = Image.new("RGB", (400, 600), (85, 145, 75))
+        draw = ImageDraw.Draw(image)
+        specifications = [
+            (0.05, 0.04, (20, 20, 24), "upper left A"),
+            (0.11, 0.04, (20, 20, 24), "upper left B"),
+            (0.05, 0.375, (126, 65, 155), "lower left A"),
+            (0.11, 0.375, (126, 65, 155), "lower left B"),
+            (0.70, 0.05, (20, 20, 24), "upper right A"),
+            (0.76, 0.05, (20, 20, 24), "upper right B"),
+            (0.70, 0.42, (126, 65, 155), "lower right A"),
+            (0.76, 0.42, (126, 65, 155), "lower right B"),
+        ]
+        regions = []
+        for x, y, outline, text in specifications:
+            height = 0.32 if "left" in text else 0.25
+            box = BoundingBox(x=x, y=y, width=0.045, height=height)
+            regions.append(
+                RecognizedRegion(
+                    bbox=box,
+                    source_text=text,
+                    confidence=0.95,
+                    orientation="vertical",
+                )
+            )
+            left, top = round(x * image.width), round(y * image.height)
+            right = round((x + box.width) * image.width)
+            bottom = round((y + box.height) * image.height)
+            for glyph_top in range(top + 3, bottom - 7, 13):
+                draw.rectangle(
+                    (left + 2, glyph_top, right - 2, glyph_top + 9),
+                    fill=outline,
+                )
+                draw.rectangle(
+                    (left + 5, glyph_top + 2, right - 5, glyph_top + 7),
+                    fill="white",
+                )
+
+        blocks = TranslationPipeline._group_vertical_text_blocks(regions, image)
+
+        self.assertEqual(len(blocks), 4)
+        self.assertEqual(sorted(len(block.source_segments) for block in blocks), [2, 2, 2, 2])
+
+    def test_uncertain_stacked_regions_remain_separate(self) -> None:
+        image = Image.new("RGB", (300, 500), (80, 140, 70))
+        regions = [
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.1, y=0.1, width=0.06, height=0.2),
+                source_text="top",
+                confidence=0.9,
+                orientation="vertical",
+            ),
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.1, y=0.315, width=0.06, height=0.2),
+                source_text="bottom",
+                confidence=0.9,
+                orientation="vertical",
+            ),
+        ]
+
+        blocks = TranslationPipeline._group_vertical_text_blocks(regions, image)
+
+        self.assertEqual(len(blocks), 2)
+
     async def test_pipeline_translates_a_vertical_block_once(self) -> None:
         class Extractor:
             async def extract(self, image):
@@ -307,8 +395,10 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
                     timings=TranslationTimings(total_ms=1),
                 )
 
-        image_file = BytesIO()
-        Image.new("RGB", (100, 100), "white").save(image_file, format="PNG")
+        boxes = [
+            BoundingBox(x=0.13, y=0.12, width=0.04, height=0.68),
+            BoundingBox(x=0.18, y=0.08, width=0.04, height=0.72),
+        ]
         translator = CapturingTranslator()
         recognition_payload = None
 
@@ -318,7 +408,7 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
                 recognition_payload = payload
 
         result = await TranslationPipeline(Extractor(), translator).process(
-            image_file.getvalue(), None, progress
+            outlined_image_bytes(boxes), None, progress
         )
 
         self.assertEqual(translator.ordered_text, ["right column\nleft column"])
@@ -400,8 +490,10 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
                     timings=TranslationTimings(total_ms=1),
                 )
 
-        image_file = BytesIO()
-        Image.new("RGB", (100, 100), "white").save(image_file, format="PNG")
+        boxes = [
+            BoundingBox(x=0.13, y=0.12, width=0.04, height=0.68),
+            BoundingBox(x=0.18, y=0.08, width=0.04, height=0.72),
+        ]
         refiner = Refiner()
         translator = Translator()
 
@@ -410,7 +502,7 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
 
         result = await TranslationPipeline(
             Extractor(), translator, refiner
-        ).process(image_file.getvalue(), None, progress)
+        ).process(outlined_image_bytes(boxes), None, progress)
 
         self.assertEqual(len(refiner.received), 1)
         self.assertEqual(
@@ -631,6 +723,44 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recognized[0].bbox, detected[0].bbox)
         self.assertEqual(recognized[0].confidence, 0.8)
         self.assertEqual(recognized[0].orientation, "vertical")
+
+    def test_high_evidence_outline_proposal_survives_blank_paddle_recognition(self) -> None:
+        detection = DetectedRegion(
+            bbox=BoundingBox(x=0.02, y=0.4, width=0.2, height=0.5),
+            confidence=0.82,
+            fallback_text="?",
+        )
+
+        recognized = PaddleOcrExtractor.parse_recognition_payloads(
+            [{"res": {"rec_text": "", "rec_score": 0.0}}],
+            [detection],
+        )
+
+        self.assertEqual(recognized[0].source_text, "?")
+        self.assertEqual(recognized[0].confidence, 0.82)
+
+    def test_purple_outlined_edge_text_gets_a_conservative_detection_proposal(self) -> None:
+        image = Image.new("RGB", (300, 500), (70, 135, 65))
+        draw = ImageDraw.Draw(image)
+        for top in range(170, 455, 22):
+            draw.rectangle((15, top, 64, top + 15), fill=(125, 55, 155))
+            draw.rectangle((22, top + 3, 57, top + 12), fill="white")
+
+        proposals = PaddleOcrExtractor._outlined_color_detections(image, np)
+
+        self.assertEqual(len(proposals), 1)
+        self.assertLess(proposals[0].bbox.x, 0.1)
+        self.assertGreater(proposals[0].bbox.height, 0.45)
+
+    def test_green_texture_does_not_create_an_outlined_text_proposal(self) -> None:
+        image = Image.new("RGB", (300, 500), (70, 135, 65))
+        draw = ImageDraw.Draw(image)
+        for top in range(0, 500, 20):
+            draw.ellipse((0, top, 80, top + 30), fill=(175, 230, 145))
+
+        proposals = PaddleOcrExtractor._outlined_color_detections(image, np)
+
+        self.assertEqual(proposals, [])
 
 
 if __name__ == "__main__":
