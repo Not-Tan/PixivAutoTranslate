@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal, Protocol
 
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from .models import BoundingBox
 
@@ -33,6 +33,7 @@ class RecognizedRegion:
 class DetectedRegion:
     bbox: BoundingBox
     confidence: float
+    fallback_text: str | None = None
 
 
 @dataclass
@@ -86,7 +87,10 @@ class PaddleOcrExtractor:
 
     DETECTION_MODEL = "PP-OCRv5_mobile_det"
     RECOGNITION_MODEL = "PP-OCRv5_mobile_rec"
-    SPARSE_DETECTION_LIMIT = 2
+    # Outlined manga pages can yield several partial columns while still
+    # missing an entire edge dialogue group. Two overlapping high-resolution
+    # passes remain cheap on CPU and recover those edge groups.
+    SPARSE_DETECTION_LIMIT = 12
     FALLBACK_DETECTION_LONG_SIDE = 1600
     SPARSE_TILE_RANGES = ((0.0, 0.55), (0.45, 1.0))
     DUPLICATE_OVERLAP_RATIO = 0.60
@@ -203,6 +207,10 @@ class PaddleOcrExtractor:
                 fallback_image.size
             )
             timings.detection_passes += 1
+        detected = self._merge_detections(
+            detected,
+            self._outlined_color_detections(rgb_image, np),
+        )
         timings.detection_ms = (perf_counter() - detection_started) * 1000
         crops = [self._crop_region(rgb_image, region.bbox) for region in detected]
         timings.recognition_crops = len(crops)
@@ -284,6 +292,156 @@ class PaddleOcrExtractor:
         return tiles
 
     @staticmethod
+    def _outlined_color_detections(
+        source: Image.Image,
+        numpy_module,
+    ) -> list[DetectedRegion]:
+        """Recover white-on-purple edge dialogue missed by the mobile detector.
+
+        This is deliberately narrow: only high-evidence white cores immediately
+        surrounded by magenta/purple ink in the outer image bands are proposed.
+        Paddle remains responsible for recognition, and normal overlap
+        deduplication discards proposals it already found.
+        """
+        pixels = numpy_module.asarray(source.convert("RGB"))
+        height, width = pixels.shape[:2]
+        maximum = pixels.max(axis=2)
+        minimum = pixels.min(axis=2)
+        chroma = maximum - minimum
+        red = pixels[..., 0].astype("int16")
+        green = pixels[..., 1].astype("int16")
+        blue = pixels[..., 2].astype("int16")
+        white_core = (maximum >= 220) & (chroma <= 45)
+        purple_ink = (
+            (chroma >= 45)
+            & ((blue - green) > 22)
+            & ((red - green) > 8)
+        )
+        near_purple = numpy_module.asarray(
+            Image.fromarray(purple_ink.astype("uint8") * 255, mode="L").filter(
+                ImageFilter.MaxFilter(7)
+            )
+        ) > 0
+        glyph_core = white_core & near_purple
+
+        proposals: list[DetectedRegion] = []
+        band_width = max(1, round(width * 0.36))
+        bands = ((0, band_width), (width - band_width, width))
+        join_rows = max(5, round(height * 0.03))
+        if join_rows % 2 == 0:
+            join_rows += 1
+        for band_left, band_right in bands:
+            band = glyph_core[:, band_left:band_right]
+            active_rows = numpy_module.count_nonzero(band, axis=1) >= 2
+            joined = numpy_module.convolve(
+                active_rows.astype("uint8"),
+                numpy_module.ones(join_rows, dtype="uint8"),
+                mode="same",
+            ) > 0
+            transitions = numpy_module.diff(
+                numpy_module.concatenate(
+                    (
+                        numpy_module.array([False]),
+                        joined,
+                        numpy_module.array([False]),
+                    )
+                ).astype("int8")
+            )
+            starts = numpy_module.where(transitions == 1)[0]
+            ends = numpy_module.where(transitions == -1)[0]
+            for top, bottom in zip(starts, ends, strict=True):
+                segment = band[top:bottom]
+                core_count = int(numpy_module.count_nonzero(segment))
+                if bottom - top < height * 0.08 or core_count < 60:
+                    continue
+                # A whole outlined dialogue group can contain multiple narrow
+                # vertical columns. Passing that full group to Paddle's line
+                # recognizer produces an empty or nonsensical result. Split at
+                # deep valleys in the horizontal white-core projection so each
+                # proposal remains one recognizable vertical line; the pipeline
+                # merges those lines back into a style-aware paragraph later.
+                column_counts = numpy_module.count_nonzero(segment, axis=0)
+                positive_counts = column_counts[column_counts > 0]
+                column_ranges: list[tuple[int, int]] = []
+                if positive_counts.size:
+                    strong_cutoff = max(
+                        8,
+                        float(numpy_module.median(positive_counts)) * 0.40,
+                    )
+                    strong_columns = column_counts >= strong_cutoff
+                    column_transitions = numpy_module.diff(
+                        numpy_module.concatenate(
+                            (
+                                numpy_module.array([False]),
+                                strong_columns,
+                                numpy_module.array([False]),
+                            )
+                        ).astype("int8")
+                    )
+                    column_starts = numpy_module.where(column_transitions == 1)[0]
+                    column_ends = numpy_module.where(column_transitions == -1)[0]
+                    column_ranges = [
+                        (int(left), int(right))
+                        for left, right in zip(
+                            column_starts,
+                            column_ends,
+                            strict=True,
+                        )
+                        if right - left >= width * 0.02
+                        and int(
+                            numpy_module.count_nonzero(segment[:, left:right])
+                        )
+                        >= 60
+                    ]
+
+                if not column_ranges:
+                    _rows, all_columns = numpy_module.nonzero(segment)
+                    column_ranges = [
+                        (int(all_columns.min()), int(all_columns.max()) + 1)
+                    ]
+
+                for column_left, column_right in column_ranges:
+                    column_segment = segment[:, column_left:column_right]
+                    rows, columns = numpy_module.nonzero(column_segment)
+                    column_core_count = int(rows.size)
+                    left = int(columns.min()) + column_left + band_left
+                    right = int(columns.max()) + column_left + band_left + 1
+                    actual_top = int(rows.min()) + int(top)
+                    actual_bottom = int(rows.max()) + int(top) + 1
+                    box_width = right - left
+                    box_height = actual_bottom - actual_top
+                    if (
+                        box_width < width * 0.02
+                        or box_width > width * 0.36
+                        or box_height <= box_width * 1.25
+                    ):
+                        continue
+                    padding_x = max(2, round(width * 0.008))
+                    padding_y = max(2, round(height * 0.006))
+                    left = max(0, left - padding_x)
+                    top_px = max(0, actual_top - padding_y)
+                    right = min(width, right + padding_x)
+                    bottom_px = min(height, actual_bottom + padding_y)
+                    proposals.append(
+                        DetectedRegion(
+                            bbox=BoundingBox(
+                                x=left / width,
+                                y=top_px / height,
+                                width=(right - left) / width,
+                                height=(bottom_px - top_px) / height,
+                            ),
+                            confidence=min(
+                                0.85,
+                                0.6
+                                + column_core_count
+                                / max(1, box_width * box_height),
+                            ),
+                            fallback_text="?",
+                        )
+                    )
+        return proposals
+
+    @staticmethod
     def _map_detection_from_tile(
         region: DetectedRegion,
         tile_bbox: BoundingBox,
@@ -296,6 +454,7 @@ class PaddleOcrExtractor:
                 height=region.bbox.height * tile_bbox.height,
             ),
             confidence=region.confidence,
+            fallback_text=region.fallback_text,
         )
 
     @classmethod
@@ -450,9 +609,17 @@ class PaddleOcrExtractor:
         for payload, detection in zip(payloads, detected):
             data = payload.get("res", payload)
             clean_text = str(data.get("rec_text", "")).strip()
+            used_fallback = False
+            if not clean_text:
+                clean_text = detection.fallback_text or ""
+                used_fallback = bool(clean_text)
             if not clean_text:
                 continue
-            score = float(data.get("rec_score", 0.5))
+            score = (
+                detection.confidence
+                if used_fallback
+                else float(data.get("rec_score", 0.5))
+            )
             confidence = min(
                 detection.confidence,
                 min(1.0, max(0.0, score)),
