@@ -129,6 +129,129 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
             ["right bubble", "first fragment", "second fragment"],
         )
 
+    def test_vertical_columns_merge_without_absorbing_a_separate_panel(self) -> None:
+        regions = [
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.13, y=0.12, width=0.04, height=0.68),
+                source_text="left column",
+                confidence=0.8,
+                orientation="vertical",
+            ),
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.18, y=0.08, width=0.04, height=0.72),
+                source_text="right column",
+                confidence=1.0,
+                orientation="vertical",
+            ),
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.72, y=0.05, width=0.06, height=0.28),
+                source_text="separate title",
+                confidence=0.95,
+                orientation="vertical",
+            ),
+        ]
+
+        blocks = TranslationPipeline._group_vertical_text_blocks(regions)
+
+        self.assertEqual(len(blocks), 2)
+        merged = next(block for block in blocks if len(block.source_segments) == 2)
+        self.assertEqual(merged.source_segments, ("right column", "left column"))
+        self.assertEqual(merged.source_text, "right column\nleft column")
+        self.assertAlmostEqual(merged.bbox.x, 0.13)
+        self.assertAlmostEqual(merged.bbox.y, 0.08)
+        self.assertAlmostEqual(merged.bbox.width, 0.09)
+        self.assertAlmostEqual(merged.bbox.height, 0.72)
+
+    def test_split_vertical_column_fragments_stay_top_to_bottom(self) -> None:
+        regions = [
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.20, y=0.10, width=0.04, height=0.15),
+                source_text="right top",
+                confidence=0.9,
+                orientation="vertical",
+            ),
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.202, y=0.265, width=0.04, height=0.15),
+                source_text="right bottom",
+                confidence=0.9,
+                orientation="vertical",
+            ),
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.15, y=0.10, width=0.04, height=0.32),
+                source_text="left column",
+                confidence=0.9,
+                orientation="vertical",
+            ),
+        ]
+
+        blocks = TranslationPipeline._group_vertical_text_blocks(regions)
+
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(
+            blocks[0].source_segments,
+            ("right top", "right bottom", "left column"),
+        )
+
+    async def test_pipeline_translates_a_vertical_block_once(self) -> None:
+        class Extractor:
+            async def extract(self, image):
+                return OcrExtraction(
+                    regions=[
+                        RecognizedRegion(
+                            bbox=BoundingBox(
+                                x=0.13, y=0.12, width=0.04, height=0.68
+                            ),
+                            source_text="left column",
+                            confidence=0.8,
+                            orientation="vertical",
+                        ),
+                        RecognizedRegion(
+                            bbox=BoundingBox(
+                                x=0.18, y=0.08, width=0.04, height=0.72
+                            ),
+                            source_text="right column",
+                            confidence=1.0,
+                            orientation="vertical",
+                        ),
+                    ],
+                    timings=OcrTimings(total_ms=1),
+                )
+
+        class CapturingTranslator:
+            ordered_text = None
+
+            async def translate(self, ordered_text):
+                self.ordered_text = ordered_text
+                return TranslationOutput(
+                    texts=["one translated paragraph"],
+                    timings=TranslationTimings(total_ms=1),
+                )
+
+        image_file = BytesIO()
+        Image.new("RGB", (100, 100), "white").save(image_file, format="PNG")
+        translator = CapturingTranslator()
+        recognition_payload = None
+
+        async def progress(stage, _message, _value, payload):
+            nonlocal recognition_payload
+            if stage == JobStage.RECOGNIZING:
+                recognition_payload = payload
+
+        result = await TranslationPipeline(Extractor(), translator).process(
+            image_file.getvalue(), None, progress
+        )
+
+        self.assertEqual(translator.ordered_text, ["right column\nleft column"])
+        self.assertEqual(len(result.regions), 1)
+        self.assertEqual(
+            result.regions[0].source_segments,
+            ["right column", "left column"],
+        )
+        self.assertEqual(result.regions[0].translated_text, "one translated paragraph")
+        self.assertEqual(recognition_payload["region_count"], 2)
+        self.assertEqual(recognition_payload["block_count"], 1)
+        self.assertEqual(len(recognition_payload["recognized_text"]), 2)
+
     def test_paddle_payload_is_normalized_without_loading_models(self) -> None:
         regions = PaddleOcrExtractor.parse_payloads(
             [
