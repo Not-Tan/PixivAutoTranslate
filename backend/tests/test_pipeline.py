@@ -338,6 +338,80 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(region.bbox.x + region.bbox.width, 1)
             self.assertLessEqual(region.bbox.y + region.bbox.height, 1)
 
+    def test_paddle_detection_is_resized_and_only_crops_are_recognized(self) -> None:
+        class Detector:
+            input_shape = None
+
+            def predict(self, input, **_kwargs):
+                self.input_shape = input.shape
+                return [
+                    {
+                        "res": {
+                            "dt_polys": [
+                                [[100, 100], [160, 100], [160, 700], [100, 700]]
+                            ],
+                            "dt_scores": [0.91],
+                        }
+                    }
+                ]
+
+        class Recognizer:
+            crop_shapes = None
+
+            def predict(self, input, **_kwargs):
+                self.crop_shapes = [crop.shape for crop in input]
+                return [{"res": {"rec_text": "縦書き", "rec_score": 0.87}}]
+
+        detector = Detector()
+        recognizer = Recognizer()
+        extractor = PaddleOcrExtractor(detection_max_side=1920)
+        extractor._detector = detector
+        extractor._recognizer = recognizer
+
+        extraction = extractor._extract_sync(Image.new("RGB", (3000, 1500), "white"))
+
+        self.assertEqual(max(detector.input_shape[:2]), 1920)
+        self.assertEqual(len(recognizer.crop_shapes), 1)
+        self.assertLess(
+            recognizer.crop_shapes[0][0] * recognizer.crop_shapes[0][1],
+            3000 * 1500,
+        )
+        self.assertGreater(
+            recognizer.crop_shapes[0][1], recognizer.crop_shapes[0][0]
+        )
+        self.assertEqual(extraction.regions[0].source_text, "縦書き")
+        self.assertEqual(extraction.timings.detection_input_width, 1920)
+        self.assertEqual(extraction.timings.detection_input_height, 960)
+        self.assertEqual(extraction.timings.recognition_crops, 1)
+
+    def test_detection_payload_maps_to_original_normalized_crop(self) -> None:
+        detected = PaddleOcrExtractor.parse_detection_payloads(
+            [
+                {
+                    "res": {
+                        "dt_polys": [
+                            [[20, 10], [40, 10], [40, 150], [20, 150]]
+                        ],
+                        "dt_scores": [0.8],
+                    }
+                }
+            ],
+            (200, 200),
+        )
+        crop = PaddleOcrExtractor._crop_region(
+            Image.new("RGB", (400, 400), "white"), detected[0].bbox
+        )
+        recognized = PaddleOcrExtractor.parse_recognition_payloads(
+            [{"res": {"rec_text": "日本語", "rec_score": 0.9}}],
+            detected,
+        )
+
+        self.assertEqual(len(detected), 1)
+        self.assertGreater(crop.width, crop.height)
+        self.assertEqual(recognized[0].bbox, detected[0].bbox)
+        self.assertEqual(recognized[0].confidence, 0.8)
+        self.assertEqual(recognized[0].orientation, "vertical")
+
 
 if __name__ == "__main__":
     unittest.main()
