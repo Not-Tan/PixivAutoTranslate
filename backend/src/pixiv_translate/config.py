@@ -12,6 +12,15 @@ def _choice(name: str, default: str, allowed: set[str]) -> str:
     return value
 
 
+def _boolean(name: str, default: bool) -> bool:
+    value = os.getenv(name, str(default)).strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be true or false.")
+
+
 @dataclass(frozen=True)
 class Settings:
     ocr_provider: str
@@ -20,6 +29,11 @@ class Settings:
     model_cache_dir: str
     ocr_detection_max_side: int
     ocr_recognition_batch_size: int
+    manga_ocr_enabled: bool
+    manga_ocr_model: str
+    manga_ocr_force_cpu: bool
+    manga_ocr_confidence_threshold: float
+    manga_ocr_padding_ratio: float
     target_language: str
     ollama_url: str
     ollama_model: str
@@ -43,6 +57,18 @@ class Settings:
             ),
             ocr_recognition_batch_size=int(
                 os.getenv("PIXIV_AT_OCR_RECOGNITION_BATCH_SIZE", "8")
+            ),
+            manga_ocr_enabled=_boolean("PIXIV_AT_MANGA_OCR_ENABLED", False),
+            manga_ocr_model=os.getenv(
+                "PIXIV_AT_MANGA_OCR_MODEL", "kha-white/manga-ocr-base"
+            ).strip()
+            or "kha-white/manga-ocr-base",
+            manga_ocr_force_cpu=_boolean("PIXIV_AT_MANGA_OCR_FORCE_CPU", False),
+            manga_ocr_confidence_threshold=float(
+                os.getenv("PIXIV_AT_MANGA_OCR_CONFIDENCE_THRESHOLD", "0.78")
+            ),
+            manga_ocr_padding_ratio=float(
+                os.getenv("PIXIV_AT_MANGA_OCR_PADDING_RATIO", "0.01")
             ),
             target_language=os.getenv("PIXIV_AT_TARGET_LANGUAGE", "English").strip()
             or "English",
@@ -69,6 +95,19 @@ class Settings:
         if not 1 <= settings.ocr_recognition_batch_size <= 64:
             raise ValueError(
                 "PIXIV_AT_OCR_RECOGNITION_BATCH_SIZE must be between 1 and 64."
+            )
+        if not 0 <= settings.manga_ocr_confidence_threshold <= 1:
+            raise ValueError(
+                "PIXIV_AT_MANGA_OCR_CONFIDENCE_THRESHOLD must be between 0 and 1."
+            )
+        if not 0 <= settings.manga_ocr_padding_ratio <= 0.1:
+            raise ValueError(
+                "PIXIV_AT_MANGA_OCR_PADDING_RATIO must be between 0 and 0.1."
+            )
+        if settings.manga_ocr_enabled and settings.ocr_provider != "paddleocr":
+            raise ValueError(
+                "PIXIV_AT_MANGA_OCR_ENABLED requires "
+                "PIXIV_AT_OCR_PROVIDER=paddleocr."
             )
         if not settings.ollama_keep_alive:
             raise ValueError("PIXIV_AT_OLLAMA_KEEP_ALIVE cannot be empty.")
