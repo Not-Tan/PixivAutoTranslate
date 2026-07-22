@@ -1,14 +1,10 @@
 (() => {
-  const PROGRESS_STAGES = Object.freeze([
-    "queued",
-    "detecting",
-    "recognizing",
-    "translating",
-    "inpainting",
-  ]);
-  const DEFAULT_STALL_TIMEOUT_MS = 8_000;
-  const DEFAULT_POLL_INTERVAL_MS = 1_500;
-  const DEFAULT_MAX_POLL_ERRORS = 5;
+  const PROTOCOL_VERSION = 2;
+  const DEFAULT_POLL_INTERVAL_MS = 750;
+  const DEFAULT_REQUEST_TIMEOUT_MS = 3_000;
+  const DEFAULT_MAX_CONSECUTIVE_FAILURES = 5;
+  const PROTOCOL_MISMATCH_MESSAGE =
+    "Extension/backend protocol mismatch. Restart the backend, reload extension 0.2.0, and fully refresh this Pixiv tab.";
 
   function endpoint(backendUrl, path) {
     const backend = String(backendUrl || "").replace(/\/$/, "");
@@ -21,35 +17,28 @@
     onProgress = () => {},
     onCompleted = () => {},
     onFailed = () => {},
-    stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
-    maxPollErrors = DEFAULT_MAX_POLL_ERRORS,
-    eventSourceFactory = (url) => new EventSource(url),
+    requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    maxConsecutiveFailures = DEFAULT_MAX_CONSECUTIVE_FAILURES,
     fetchImpl = (...args) => fetch(...args),
+    abortControllerFactory = () => new AbortController(),
   }) {
-    if (!job?.events_url || !job?.status_url) {
-      throw new Error("The backend did not provide job event and status URLs.");
+    if (!job?.status_url) {
+      throw new Error("The backend did not provide a job status URL.");
     }
 
-    const eventsUrl = endpoint(backendUrl, job.events_url);
     const statusUrl = endpoint(backendUrl, job.status_url);
-    let source = null;
     let terminal = false;
-    let polling = false;
-    let pollErrors = 0;
     let pollTimer = null;
-    let stallTimer = null;
-
-    function clearTimer(timer) {
-      if (timer !== null) clearTimeout(timer);
-    }
+    let activeController = null;
+    let consecutiveFailures = 0;
+    let latestRevision = 0;
 
     function cleanup() {
-      clearTimer(pollTimer);
-      clearTimer(stallTimer);
+      if (pollTimer !== null) clearTimeout(pollTimer);
       pollTimer = null;
-      stallTimer = null;
-      source?.close();
+      activeController?.abort();
+      activeController = null;
     }
 
     function complete(result) {
@@ -66,111 +55,102 @@
       onFailed(message);
     }
 
+    function hasMatchingProtocol(value) {
+      return Number(value) === PROTOCOL_VERSION;
+    }
+
     function schedulePoll() {
       if (terminal) return;
-      clearTimer(pollTimer);
-      pollTimer = setTimeout(pollOnce, pollIntervalMs);
+      pollTimer = setTimeout(() => void pollOnce(), pollIntervalMs);
+    }
+
+    async function fetchSnapshot() {
+      const controller = abortControllerFactory();
+      activeController = controller;
+      let timeoutId;
+      const timeout = new Promise((_, reject) => {
+        timeoutId = setTimeout(() => {
+          controller.abort();
+          reject(new Error("Job status request timed out."));
+        }, requestTimeoutMs);
+      });
+      const request = (async () => {
+        const response = await fetchImpl(statusUrl, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.status === 404) {
+          const error = new Error(
+            "Translation job expired after the backend restarted. Try translating again."
+          );
+          error.fatal = true;
+          throw error;
+        }
+        if (!response.ok) {
+          throw new Error(`Job status request failed (${response.status}).`);
+        }
+        return response.json();
+      })();
+
+      try {
+        return await Promise.race([request, timeout]);
+      } finally {
+        clearTimeout(timeoutId);
+        if (activeController === controller) activeController = null;
+      }
     }
 
     async function pollOnce() {
       if (terminal) return;
       try {
-        const response = await fetchImpl(statusUrl, { cache: "no-store" });
+        const snapshot = await fetchSnapshot();
         if (terminal) return;
-        if (response.status === 404) {
-          fail("Translation job expired after the backend restarted. Try translating again.");
+        if (!hasMatchingProtocol(snapshot?.protocol_version)) {
+          fail(PROTOCOL_MISMATCH_MESSAGE);
           return;
-        }
-        if (!response.ok) {
-          throw new Error(`Job status request failed (${response.status}).`);
         }
 
-        const snapshot = await response.json();
-        if (terminal) return;
-        pollErrors = 0;
-        if (snapshot.stage === "completed") {
-          if (snapshot.result) {
-            complete(snapshot.result);
-          } else {
-            fail("The backend completed the job without returning a result.");
+        consecutiveFailures = 0;
+        const revision = Number(snapshot.revision || 0);
+        if (revision > latestRevision) {
+          latestRevision = revision;
+          if (snapshot.stage === "completed") {
+            if (snapshot.result) complete(snapshot.result);
+            else fail("The backend completed the job without returning a result.");
+            return;
           }
-          return;
-        }
-        if (snapshot.stage === "failed") {
-          fail(snapshot.error || "Translation failed.");
-          return;
+          if (snapshot.stage === "failed") {
+            fail(snapshot.error || snapshot.message || "Translation failed.");
+            return;
+          }
+          onProgress(snapshot);
         }
         schedulePoll();
-      } catch (_error) {
+      } catch (error) {
         if (terminal) return;
-        pollErrors += 1;
-        if (pollErrors >= maxPollErrors) {
-          fail("Lost connection to the local backend. Check that it is still running.");
+        if (error?.fatal) {
+          fail(error.message);
+          return;
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= maxConsecutiveFailures) {
+          fail(
+            "Cannot reach the local backend after five attempts. Confirm it is running, then retry."
+          );
           return;
         }
         schedulePoll();
       }
     }
 
-    function startPolling() {
-      if (terminal || polling) return;
-      polling = true;
-      clearTimer(stallTimer);
-      stallTimer = null;
+    // Start in a microtask so callers can install the returned watcher as the owner first.
+    Promise.resolve().then(() => {
+      if (!hasMatchingProtocol(job.protocol_version)) {
+        fail(PROTOCOL_MISMATCH_MESSAGE);
+        return;
+      }
       void pollOnce();
-    }
-
-    function armStallTimer() {
-      if (terminal || polling) return;
-      clearTimer(stallTimer);
-      stallTimer = setTimeout(startPolling, stallTimeoutMs);
-    }
-
-    function parseEvent(message) {
-      return JSON.parse(message.data);
-    }
-
-    function handleProgress(message) {
-      if (terminal) return;
-      try {
-        const event = parseEvent(message);
-        armStallTimer();
-        onProgress(event);
-      } catch (_error) {
-        startPolling();
-      }
-    }
-
-    try {
-      source = eventSourceFactory(eventsUrl);
-      for (const stage of PROGRESS_STAGES) {
-        source.addEventListener(stage, handleProgress);
-      }
-      source.addEventListener("completed", (message) => {
-        try {
-          const event = parseEvent(message);
-          if (event.payload?.result) {
-            complete(event.payload.result);
-          } else {
-            startPolling();
-          }
-        } catch (_error) {
-          startPolling();
-        }
-      });
-      source.addEventListener("failed", (message) => {
-        try {
-          const event = parseEvent(message);
-          fail(event.message || "Translation failed.");
-        } catch (_error) {
-          fail("Translation failed.");
-        }
-      });
-      source.onerror = startPolling;
-      armStallTimer();
-    } catch (_error) {
-      startPolling();
-    }
+    });
 
     return Object.freeze({
       cancel() {
@@ -181,5 +161,8 @@
     });
   }
 
-  globalThis.PixivAutoTranslateJobs = Object.freeze({ createJobWatcher });
+  globalThis.PixivAutoTranslateJobs = Object.freeze({
+    PROTOCOL_VERSION,
+    createJobWatcher,
+  });
 })();
