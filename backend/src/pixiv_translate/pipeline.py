@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import math
 import re
+from dataclasses import dataclass
 from io import BytesIO
 from time import perf_counter
 from typing import Awaitable, Callable
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageFilter, UnidentifiedImageError
 
 from .models import (
     BoundingBox,
@@ -18,10 +21,31 @@ from .models import (
 from .ocr import MockTextExtractor, RecognizedRegion, TextExtractor
 from .refiners import BlockRefiner, RefinementTimings
 from .rendering import RasterRenderer, RasterTimings
-from .translators import MockTranslator, Translator
+from .translators import MockTranslator, TranslationMode, Translator
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - backend image extras install NumPy
+    np = None
 
 
 ProgressCallback = Callable[[JobStage, str, float, dict | None], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class _InkStyleSignature:
+    vector: tuple[float, ...]
+    confidence: float
+
+    def agrees_with(self, other: "_InkStyleSignature", threshold: float = 0.78) -> bool:
+        if self.confidence < 0.50 or other.confidence < 0.50:
+            return False
+        dot = sum(first * second for first, second in zip(self.vector, other.vector))
+        first_norm = math.sqrt(sum(value * value for value in self.vector))
+        second_norm = math.sqrt(sum(value * value for value in other.vector))
+        if first_norm <= 0 or second_norm <= 0:
+            return False
+        return dot / (first_norm * second_norm) >= threshold
 
 
 class TranslationPipeline:
@@ -66,12 +90,19 @@ class TranslationPipeline:
                 status[name] = "ready"
         return status
 
+    async def cache_identity(self, translation_mode: TranslationMode) -> str:
+        identity = getattr(self.translator, "cache_identity", None)
+        if identity is None:
+            return f"{translation_mode}:{self.translator.__class__.__name__}"
+        return await identity(translation_mode)
+
     async def process(
         self,
         image_bytes: bytes,
         source_url: str | None,
         on_progress: ProgressCallback,
         image_download_ms: float | None = None,
+        translation_mode: TranslationMode = "fast",
     ) -> TranslationResult:
         pipeline_started = perf_counter()
         decode_started = perf_counter()
@@ -84,7 +115,7 @@ class TranslationPipeline:
         await on_progress(JobStage.DETECTING, "Detecting manga text regions", 0.15, None)
         extraction = await self.extractor.extract(image)
         raw_regions = extraction.regions
-        text_blocks = self._group_vertical_text_blocks(raw_regions)
+        text_blocks = self._group_vertical_text_blocks(raw_regions, image)
         ordered = self._japanese_reading_order(text_blocks)
         refinement_timings = RefinementTimings()
         if self.block_refiner is not None:
@@ -167,7 +198,12 @@ class TranslationPipeline:
         source_text = [region.source_text for region in ordered]
 
         await on_progress(JobStage.TRANSLATING, "Translating with page context", 0.65, None)
-        translation = await self.translator.translate(source_text)
+        translate_parameters = inspect.signature(self.translator.translate).parameters
+        translation = (
+            await self.translator.translate(source_text, translation_mode)
+            if "translation_mode" in translate_parameters
+            else await self.translator.translate(source_text)
+        )
         if len(translation.texts) != len(ordered):
             raise ValueError("Translator returned a different number of regions.")
 
@@ -237,6 +273,12 @@ class TranslationPipeline:
             ollama_model_load_ms=translation.timings.model_load_ms,
             ollama_prompt_eval_ms=translation.timings.prompt_eval_ms,
             ollama_eval_ms=translation.timings.eval_ms,
+            translation_mode=translation.timings.mode,
+            translation_model=translation.timings.model,
+            translation_model_digest=translation.timings.model_digest,
+            translation_prompt_tokens=translation.timings.prompt_tokens,
+            translation_output_tokens=translation.timings.output_tokens,
+            translation_tokens_per_second=translation.timings.tokens_per_second,
             bubble_detection_ms=(
                 raster_timings.bubble_detection_ms if self.renderer else None
             ),
@@ -252,6 +294,8 @@ class TranslationPipeline:
             image_width=image.width,
             image_height=image.height,
             source_url=source_url,
+            translation_mode=translation.timings.mode,
+            translation_model=translation.timings.model,
             regions=result_regions,
             rendered_image_available=rendered_image is not None,
             diagnostics=diagnostics,
@@ -322,9 +366,15 @@ class TranslationPipeline:
     def _group_vertical_text_blocks(
         cls,
         regions: list[RecognizedRegion],
+        image: Image.Image | None = None,
     ) -> list[RecognizedRegion]:
-        """Merge connected vertical OCR columns while leaving distinct panels apart."""
+        """Merge vertical columns only when their geometry and ink style agree."""
         vertical = [region for region in regions if region.orientation == "vertical"]
+        styles = (
+            [cls._ink_style_signature(image, region.bbox) for region in vertical]
+            if image is not None
+            else [None for _ in vertical]
+        )
         grouped = [region for region in regions if region.orientation != "vertical"]
         unvisited = set(range(len(vertical)))
 
@@ -346,7 +396,10 @@ class TranslationPipeline:
                 for candidate in candidates:
                     component = [vertical[index] for index in component_indices]
                     if not cls._vertical_regions_are_neighbors(
-                        vertical[current], vertical[candidate]
+                        vertical[current],
+                        vertical[candidate],
+                        styles[current],
+                        styles[candidate],
                     ) or not cls._vertical_component_can_include(
                         component,
                         vertical[candidate],
@@ -380,6 +433,8 @@ class TranslationPipeline:
     def _vertical_regions_are_neighbors(
         first: RecognizedRegion,
         second: RecognizedRegion,
+        first_style: _InkStyleSignature | None = None,
+        second_style: _InkStyleSignature | None = None,
     ) -> bool:
         first_right = first.bbox.x + first.bbox.width
         second_right = second.bbox.x + second.bbox.width
@@ -400,11 +455,17 @@ class TranslationPipeline:
                 max(first.bbox.y, second.bbox.y)
                 - min(first_bottom, second_bottom),
             )
-            max_vertical_gap = min(
-                0.04,
-                max(0.015, min(first.bbox.height, second.bbox.height) * 0.35),
+            if first_style is None and second_style is None:
+                max_vertical_gap = min(
+                    0.04,
+                    max(0.015, min(first.bbox.height, second.bbox.height) * 0.35),
+                )
+                return vertical_gap <= max_vertical_gap
+            return vertical_gap <= 0.02 and bool(
+                first_style
+                and second_style
+                and first_style.agrees_with(second_style)
             )
-            return vertical_gap <= max_vertical_gap
 
         overlap_ratio = vertical_overlap / min(
             first.bbox.height, second.bbox.height
@@ -420,7 +481,99 @@ class TranslationPipeline:
             0.035,
             max(0.012, min(first.bbox.width, second.bbox.width) * 0.75),
         )
-        return horizontal_gap <= max_horizontal_gap
+        if first_style is None and second_style is None:
+            return horizontal_gap <= max_horizontal_gap
+        return horizontal_gap <= max_horizontal_gap and bool(
+            first_style
+            and second_style
+            and first_style.agrees_with(second_style)
+        )
+
+    @classmethod
+    def _ink_style_signature(
+        cls,
+        image: Image.Image | None,
+        box: BoundingBox,
+    ) -> _InkStyleSignature:
+        """Describe the outline surrounding light glyph cores in HSV space.
+
+        The first component represents a dark/black outline and the remaining
+        six components are hue buckets for colored outlines. A dark-text
+        fallback keeps ordinary black-on-white narration columns mergeable.
+        """
+        uncertain = _InkStyleSignature((0.0,) * 7, 0.0)
+        if image is None or np is None:
+            return uncertain
+        width, height = image.size
+        pad = max(2, round(min(width, height) * 0.004))
+        left = max(0, math.floor(box.x * width) - pad)
+        top = max(0, math.floor(box.y * height) - pad)
+        right = min(width, math.ceil((box.x + box.width) * width) + pad)
+        bottom = min(height, math.ceil((box.y + box.height) * height) + pad)
+        if right <= left or bottom <= top:
+            return uncertain
+
+        rgb = np.asarray(image.crop((left, top, right, bottom)).convert("RGB"), dtype="float32") / 255.0
+        maximum = rgb.max(axis=2)
+        minimum = rgb.min(axis=2)
+        delta = maximum - minimum
+        saturation = np.divide(delta, maximum, out=np.zeros_like(delta), where=maximum > 0)
+        hue = np.zeros_like(maximum)
+        nonzero = delta > 1e-5
+        red = (maximum == rgb[..., 0]) & nonzero
+        green = (maximum == rgb[..., 1]) & nonzero
+        blue = (maximum == rgb[..., 2]) & nonzero
+        red_hue = np.divide(rgb[..., 1] - rgb[..., 2], delta, out=np.zeros_like(delta), where=nonzero)
+        green_hue = np.divide(rgb[..., 2] - rgb[..., 0], delta, out=np.zeros_like(delta), where=nonzero)
+        blue_hue = np.divide(rgb[..., 0] - rgb[..., 1], delta, out=np.zeros_like(delta), where=nonzero)
+        hue[red] = red_hue[red] % 6
+        hue[green] = green_hue[green] + 2
+        hue[blue] = blue_hue[blue] + 4
+        hue /= 6.0
+
+        light_core = (maximum >= 0.72) & (saturation <= 0.34)
+        radius = max(3, min(9, (round(min(rgb.shape[:2]) * 0.035) * 2 + 1)))
+        if radius % 2 == 0:
+            radius += 1
+        dilated = np.asarray(
+            Image.fromarray(light_core.astype("uint8") * 255, mode="L").filter(
+                ImageFilter.MaxFilter(radius)
+            )
+        ) > 0
+        ring = dilated & ~light_core
+        outline = ring & ((maximum <= 0.58) | (saturation >= 0.34))
+        area = maximum.size
+        outline_count = int(np.count_nonzero(outline))
+
+        # Black glyphs on a pale container do not have white cores. They still
+        # receive a confident dark signature, allowing neighboring columns in
+        # the same narration panel to merge.
+        if outline_count < max(10, round(area * 0.006)):
+            dark = maximum <= min(0.48, float(np.percentile(maximum, 22)))
+            dark_count = int(np.count_nonzero(dark))
+            if dark_count < max(10, round(area * 0.012)):
+                return uncertain
+            confidence = min(1.0, dark_count / max(1.0, area * 0.06))
+            return _InkStyleSignature((1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), confidence)
+
+        values = [float(np.count_nonzero(outline & (maximum < 0.34)))]
+        colored = outline & (saturation >= 0.34) & (maximum >= 0.22)
+        for bucket in range(6):
+            values.append(
+                float(
+                    np.count_nonzero(
+                        colored & (hue >= bucket / 6) & (hue < (bucket + 1) / 6)
+                    )
+                )
+            )
+        total = sum(values)
+        if total <= 0:
+            return uncertain
+        vector = tuple(value / total for value in values)
+        core_count = int(np.count_nonzero(light_core))
+        evidence = min(core_count / max(1.0, area * 0.08), outline_count / max(1.0, area * 0.04))
+        concentration = max(vector)
+        return _InkStyleSignature(vector, min(1.0, evidence) * concentration)
 
     @classmethod
     def _merge_vertical_block(
