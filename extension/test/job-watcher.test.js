@@ -2,27 +2,6 @@ const assert = require("node:assert/strict");
 
 require("../job-watcher.js");
 
-class FakeEventSource {
-  constructor(url) {
-    this.url = url;
-    this.listeners = new Map();
-    this.closed = false;
-    this.onerror = null;
-  }
-
-  addEventListener(name, listener) {
-    this.listeners.set(name, listener);
-  }
-
-  emit(name, payload) {
-    this.listeners.get(name)?.({ data: JSON.stringify(payload) });
-  }
-
-  close() {
-    this.closed = true;
-  }
-}
-
 function response(payload, status = 200) {
   return {
     ok: status >= 200 && status < 300,
@@ -33,118 +12,166 @@ function response(payload, status = 200) {
   };
 }
 
+function job(id = "job") {
+  return {
+    protocol_version: 2,
+    status_url: `/v1/jobs/${id}`,
+    rendered_url: `/v1/jobs/${id}/rendered`,
+  };
+}
+
+function snapshot(stage, revision, extra = {}) {
+  return {
+    protocol_version: 2,
+    id: "job",
+    stage,
+    message: stage,
+    progress: stage === "completed" ? 1 : 0.9,
+    revision,
+    updated_at: new Date().toISOString(),
+    ...extra,
+  };
+}
+
 function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function pollsToCompletionAfterEventStreamFailure() {
-  const source = new FakeEventSource();
+async function immediateCacheCompletion() {
   const completed = [];
-  const watcher = globalThis.PixivAutoTranslateJobs.createJobWatcher({
-    backendUrl: "http://127.0.0.1:8000",
-    job: {
-      events_url: "/v1/jobs/one/events",
-      status_url: "/v1/jobs/one",
-    },
-    eventSourceFactory: (url) => {
-      source.url = url;
-      return source;
-    },
-    fetchImpl: async () => response({ stage: "completed", result: { id: "result" } }),
-    onCompleted: (result) => completed.push(result),
-    stallTimeoutMs: 100,
-    pollIntervalMs: 1,
-  });
-
-  source.onerror();
-  await delay(5);
-
-  assert.deepEqual(completed, [{ id: "result" }]);
-  assert.equal(source.closed, true);
-  watcher.cancel();
-}
-
-async function completesDirectlyFromTheEventStream() {
-  const source = new FakeEventSource();
-  const completed = [];
-  let fetchCalls = 0;
   globalThis.PixivAutoTranslateJobs.createJobWatcher({
     backendUrl: "http://127.0.0.1:8000",
-    job: {
-      events_url: "/v1/jobs/direct/events",
-      status_url: "/v1/jobs/direct",
-    },
-    eventSourceFactory: () => source,
-    fetchImpl: async () => {
-      fetchCalls += 1;
-      return response({ stage: "completed", result: { id: "polled" } });
-    },
+    job: job("cached"),
+    fetchImpl: async () =>
+      response(snapshot("completed", 2, { result: { cache_hit: true } })),
     onCompleted: (result) => completed.push(result),
-    stallTimeoutMs: 100,
     pollIntervalMs: 1,
   });
-
-  source.emit("completed", { payload: { result: { id: "streamed" } } });
-  await delay(2);
-
-  assert.deepEqual(completed, [{ id: "streamed" }]);
-  assert.equal(fetchCalls, 0);
-  assert.equal(source.closed, true);
+  await delay(5);
+  assert.deepEqual(completed, [{ cache_hit: true }]);
 }
 
-async function pollingReportsAnExpiredJob() {
-  const source = new FakeEventSource();
+async function progressesFromNinetyPercentToCompleted() {
+  const progress = [];
+  const completed = [];
+  const replies = [
+    snapshot("detecting", 2, { message: "Using cached result", progress: 0.9 }),
+    snapshot("completed", 3, { result: { id: "done" } }),
+  ];
+  globalThis.PixivAutoTranslateJobs.createJobWatcher({
+    backendUrl: "http://127.0.0.1:8000",
+    job: job("progress"),
+    fetchImpl: async () => response(replies.shift()),
+    onProgress: (value) => progress.push(value.progress),
+    onCompleted: (result) => completed.push(result),
+    pollIntervalMs: 1,
+  });
+  await delay(10);
+  assert.deepEqual(progress, [0.9]);
+  assert.deepEqual(completed, [{ id: "done" }]);
+}
+
+async function abortsHungRequestsAndReportsBackendUnreachable() {
+  let aborts = 0;
   const failures = [];
   globalThis.PixivAutoTranslateJobs.createJobWatcher({
     backendUrl: "http://127.0.0.1:8000",
-    job: {
-      events_url: "/v1/jobs/two/events",
-      status_url: "/v1/jobs/two",
+    job: job("hung"),
+    fetchImpl: async (_url, options) => {
+      options.signal.addEventListener("abort", () => {
+        aborts += 1;
+      });
+      return new Promise(() => {});
     },
-    eventSourceFactory: () => source,
-    fetchImpl: async () => response(null, 404),
     onFailed: (message) => failures.push(message),
-    stallTimeoutMs: 100,
+    requestTimeoutMs: 2,
     pollIntervalMs: 1,
+    maxConsecutiveFailures: 5,
   });
-
-  source.onerror();
-  await delay(5);
-
+  await delay(150);
+  assert.equal(aborts, 5);
   assert.equal(failures.length, 1);
-  assert.match(failures[0], /backend restarted/);
-  assert.equal(source.closed, true);
+  assert.match(failures[0], /five attempts/);
 }
 
-async function cancellationIgnoresAnOldTerminalEvent() {
-  const source = new FakeEventSource();
+async function recoversAfterTransientFailures() {
+  let calls = 0;
+  const completed = [];
+  globalThis.PixivAutoTranslateJobs.createJobWatcher({
+    backendUrl: "http://127.0.0.1:8000",
+    job: job("transient"),
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls < 3) throw new Error("temporary");
+      return response(snapshot("completed", 4, { result: { recovered: true } }));
+    },
+    onCompleted: (result) => completed.push(result),
+    pollIntervalMs: 1,
+  });
+  await delay(60);
+  assert.equal(calls, 3);
+  assert.deepEqual(completed, [{ recovered: true }]);
+}
+
+async function rejectsProtocolMismatch() {
+  let fetchCalls = 0;
+  const failures = [];
+  globalThis.PixivAutoTranslateJobs.createJobWatcher({
+    backendUrl: "http://127.0.0.1:8000",
+    job: { ...job("old"), protocol_version: 1 },
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return response(snapshot("completed", 1));
+    },
+    onFailed: (message) => failures.push(message),
+  });
+  await delay(3);
+  assert.equal(fetchCalls, 0);
+  assert.match(failures[0], /restart the backend.*reload extension.*refresh/i);
+}
+
+async function rejectsSnapshotProtocolMismatch() {
+  const failures = [];
+  globalThis.PixivAutoTranslateJobs.createJobWatcher({
+    backendUrl: "http://127.0.0.1:8000",
+    job: job("old-snapshot"),
+    fetchImpl: async () =>
+      response({ ...snapshot("completed", 2), protocol_version: 1 }),
+    onFailed: (message) => failures.push(message),
+  });
+  await delay(3);
+  assert.match(failures[0], /protocol mismatch/i);
+}
+
+async function cancellationSuppressesStaleCompletion() {
+  let resolveFetch;
   const completed = [];
   const watcher = globalThis.PixivAutoTranslateJobs.createJobWatcher({
     backendUrl: "http://127.0.0.1:8000",
-    job: {
-      events_url: "/v1/jobs/three/events",
-      status_url: "/v1/jobs/three",
-    },
-    eventSourceFactory: () => source,
-    fetchImpl: async () => response({ stage: "detecting" }),
+    job: job("stale"),
+    fetchImpl: () =>
+      new Promise((resolve) => {
+        resolveFetch = resolve;
+      }),
     onCompleted: (result) => completed.push(result),
-    stallTimeoutMs: 100,
     pollIntervalMs: 1,
   });
-
+  await delay(1);
   watcher.cancel();
-  source.emit("completed", { payload: { result: { id: "stale" } } });
-
+  resolveFetch(response(snapshot("completed", 2, { result: { stale: true } })));
+  await delay(3);
   assert.deepEqual(completed, []);
-  assert.equal(source.closed, true);
 }
 
 (async () => {
-  await pollsToCompletionAfterEventStreamFailure();
-  await completesDirectlyFromTheEventStream();
-  await pollingReportsAnExpiredJob();
-  await cancellationIgnoresAnOldTerminalEvent();
-  console.log("job-watcher: 4 cases passed");
+  await immediateCacheCompletion();
+  await progressesFromNinetyPercentToCompleted();
+  await abortsHungRequestsAndReportsBackendUnreachable();
+  await recoversAfterTransientFailures();
+  await rejectsProtocolMismatch();
+  await rejectsSnapshotProtocolMismatch();
+  await cancellationSuppressesStaleCompletion();
+  console.log("job-watcher: 7 cases passed");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
