@@ -35,6 +35,7 @@ class TextRegion(BaseModel):
     id: str
     bbox: BoundingBox
     source_text: str
+    source_segments: list[str] = Field(default_factory=list)
     translated_text: str
     confidence: float = Field(ge=0, le=1)
     orientation: Literal["vertical", "horizontal", "unknown"] = "unknown"

@@ -24,6 +24,7 @@ class RecognizedRegion:
     source_text: str
     confidence: float
     orientation: Orientation = "unknown"
+    source_segments: tuple[str, ...] = ()
 
 
 @dataclass

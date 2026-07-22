@@ -152,6 +152,7 @@ async def _run_job(
                         {
                             "id": region.id,
                             "source_text": region.source_text,
+                            "source_segments": region.source_segments,
                             "translated_text": region.translated_text,
                             "confidence": round(region.confidence, 4),
                             "orientation": region.orientation,
