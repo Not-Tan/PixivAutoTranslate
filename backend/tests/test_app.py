@@ -39,10 +39,9 @@ class FakeRenderedPipeline:
 
     def __init__(self) -> None:
         self.calls = 0
-        self.modes = []
 
-    async def cache_identity(self, translation_mode):
-        return f"{translation_mode}:fake@digest"
+    async def cache_identity(self):
+        return "translategemma:4b@fake-digest"
 
     async def prewarm(self) -> dict[str, str]:
         return {"ocr": "ready", "manga_ocr": "disabled", "translator": "ready"}
@@ -53,10 +52,8 @@ class FakeRenderedPipeline:
         source_url,
         on_progress,
         image_download_ms=None,
-        translation_mode="fast",
     ) -> TranslationResult:
         self.calls += 1
-        self.modes.append(translation_mode)
         await on_progress(
             JobStage.DETECTING,
             "Detecting text",
@@ -64,8 +61,7 @@ class FakeRenderedPipeline:
             {"cache_hit": False},
         )
         result = completed_result(source_url)
-        result.translation_mode = translation_mode
-        result.translation_model = f"fake-{translation_mode}"
+        result.translation_model = "translategemma:4b"
         result.diagnostics.image_download_ms = image_download_ms
         return result
 
@@ -93,7 +89,7 @@ class AppApiTest(unittest.TestCase):
         app_module.pipeline = pipeline
         app_module.runner = TranslationRunner(
             pipeline,
-            ResultCache(self.temporary.name, namespace="api-protocol-v2"),
+            ResultCache(self.temporary.name, namespace="api-protocol-v3"),
         )
 
     def _submit_and_poll(self, payload: bytes = b"image bytes") -> tuple[dict, dict]:
@@ -104,7 +100,7 @@ class AppApiTest(unittest.TestCase):
         )
         self.assertEqual(accepted_response.status_code, 202)
         accepted = accepted_response.json()
-        self.assertEqual(accepted["protocol_version"], 2)
+        self.assertEqual(accepted["protocol_version"], 3)
 
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
@@ -124,11 +120,19 @@ class AppApiTest(unittest.TestCase):
             CACHE_PIPELINE_REVISION,
         )
 
+    def test_health_reports_single_translation_and_recognition_models(self) -> None:
+        payload = self.client.get("/health").json()
+
+        self.assertEqual(payload["protocol_version"], 3)
+        self.assertIn("ocr_recognition_model", payload)
+        self.assertIn("translation_model", payload)
+        self.assertNotIn("translation_modes", payload)
+
     def test_submit_poll_and_fetch_png_then_repeat_as_cache_hit(self) -> None:
         accepted, snapshot = self._submit_and_poll()
 
         self.assertEqual(snapshot["stage"], "completed")
-        self.assertEqual(snapshot["protocol_version"], 2)
+        self.assertEqual(snapshot["protocol_version"], 3)
         self.assertEqual(snapshot["message"], "Rendered translation is ready")
         self.assertEqual(snapshot["progress"], 1)
         self.assertGreaterEqual(snapshot["revision"], 2)
@@ -186,7 +190,7 @@ class AppApiTest(unittest.TestCase):
         for accepted in accepted_jobs:
             self.assertEqual(self.client.get(accepted["rendered_url"]).content, PNG_BYTES)
 
-    def test_quality_mode_is_propagated_and_reported(self) -> None:
+    def test_legacy_quality_request_uses_the_single_model(self) -> None:
         response = self.client.post(
             "/v1/jobs?translation_mode=quality",
             content=b"quality image",
@@ -199,9 +203,21 @@ class AppApiTest(unittest.TestCase):
             if snapshot["stage"] == "completed":
                 break
             time.sleep(0.01)
-        self.assertEqual(snapshot["result"]["translation_mode"], "quality")
-        self.assertEqual(snapshot["result"]["translation_model"], "fake-quality")
-        self.assertIn("quality", self.pipeline.modes)
+        self.assertNotIn("translation_mode", snapshot["result"])
+        self.assertEqual(
+            snapshot["result"]["translation_model"], "translategemma:4b"
+        )
+
+    def test_legacy_fast_request_has_actionable_reload_error(self) -> None:
+        response = self.client.post(
+            "/v1/jobs?translation_mode=fast",
+            content=b"stale extension image",
+            headers={"Content-Type": "image/png"},
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("removed", response.json()["detail"])
+        self.assertIn("0.4.0", response.json()["detail"])
 
 
 class RenderedImageEndpointTest(unittest.IsolatedAsyncioTestCase):
@@ -311,7 +327,7 @@ class JobSnapshotTest(unittest.TestCase):
         self.assertEqual(second.message, "Detecting")
         self.assertEqual(second.progress, 0.25)
         self.assertGreaterEqual(second.updated_at, first.updated_at)
-        self.assertEqual(second.protocol_version, 2)
+        self.assertEqual(second.protocol_version, 3)
 
     def test_log_sanitizer_never_retains_binary_payloads(self) -> None:
         sanitized = app_module._without_binary(
