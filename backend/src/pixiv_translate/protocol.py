@@ -1,3 +1,3 @@
-BACKEND_VERSION = "0.3.0"
-CACHE_PIPELINE_REVISION = "style-aware-typesetting-v3"
-PROTOCOL_VERSION = 2
+BACKEND_VERSION = "0.4.0"
+CACHE_PIPELINE_REVISION = "adaptive-background-covers-v4"
+PROTOCOL_VERSION = 3
