@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+DEFAULT_GLOSSARY_PATH = str(Path(__file__).resolve().parents[2] / "glossary.json")
 
 
 def _choice(name: str, default: str, allowed: set[str]) -> str:
@@ -35,6 +39,8 @@ class Settings:
     manga_ocr_force_cpu: bool
     manga_ocr_confidence_threshold: float
     manga_ocr_padding_ratio: float
+    manga_ocr_max_blocks_per_page: int
+    glossary_path: str | None
     raster_rendering_enabled: bool
     typesetting_font_path: str | None
     inpaint_radius: int
@@ -80,6 +86,13 @@ class Settings:
             manga_ocr_padding_ratio=float(
                 os.getenv("PIXIV_AT_MANGA_OCR_PADDING_RATIO", "0.01")
             ),
+            manga_ocr_max_blocks_per_page=int(
+                os.getenv("PIXIV_AT_MANGA_OCR_MAX_BLOCKS_PER_PAGE", "4")
+            ),
+            glossary_path=(
+                os.getenv("PIXIV_AT_GLOSSARY_PATH", DEFAULT_GLOSSARY_PATH).strip()
+                or None
+            ),
             raster_rendering_enabled=_boolean(
                 "PIXIV_AT_RASTER_RENDERING_ENABLED", False
             ),
@@ -92,10 +105,15 @@ class Settings:
             ollama_url=os.getenv("PIXIV_AT_OLLAMA_URL", "http://127.0.0.1:11434").strip(),
             ollama_model=os.getenv(
                 "PIXIV_AT_OLLAMA_MODEL",
-                os.getenv("PIXIV_AT_OLLAMA_QUALITY_MODEL", "translategemma:4b"),
+                os.getenv(
+                    "PIXIV_AT_OLLAMA_QUALITY_MODEL",
+                    "translategemma:12b-it-q4_K_M",
+                ),
             ).strip()
-            or "translategemma:4b",
-            ollama_timeout_seconds=float(os.getenv("PIXIV_AT_OLLAMA_TIMEOUT_SECONDS", "120")),
+            or "translategemma:12b-it-q4_K_M",
+            ollama_timeout_seconds=float(
+                os.getenv("PIXIV_AT_OLLAMA_TIMEOUT_SECONDS", "300")
+            ),
             ollama_keep_alive=os.getenv("PIXIV_AT_OLLAMA_KEEP_ALIVE", "30m").strip(),
             result_cache_dir=os.getenv(
                 "PIXIV_AT_RESULT_CACHE_DIR", ".cache/results"
@@ -129,6 +147,10 @@ class Settings:
         if not 0 <= settings.manga_ocr_padding_ratio <= 0.1:
             raise ValueError(
                 "PIXIV_AT_MANGA_OCR_PADDING_RATIO must be between 0 and 0.1."
+            )
+        if not 1 <= settings.manga_ocr_max_blocks_per_page <= 16:
+            raise ValueError(
+                "PIXIV_AT_MANGA_OCR_MAX_BLOCKS_PER_PAGE must be between 1 and 16."
             )
         if settings.manga_ocr_enabled and settings.ocr_provider != "paddleocr":
             raise ValueError(
