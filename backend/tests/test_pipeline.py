@@ -64,6 +64,7 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         )
         serialized_region = result.model_dump()["regions"][0]
         self.assertIn("source_bbox", serialized_region)
+        self.assertEqual(len(serialized_region["source_segment_bboxes"]), 1)
         self.assertIn("overlay_bbox", serialized_region)
         self.assertNotIn("bbox", serialized_region)
         self.assertEqual(
@@ -97,7 +98,12 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result.regions[0].bubble_bbox)
         self.assertIn(
             result.regions[0].cleanup_mode,
-            {"masked", "none", "inpainted_outline", "outlined_overlay"},
+            {
+                "solid_cover",
+                "gradient_cover",
+                "inpainted_cover",
+                "fallback_cover",
+            },
         )
         self.assertEqual(inpainting_payloads, [{"mode": "raster"}])
 
@@ -114,6 +120,60 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(TranslationPipeline._keep_text_block(noise))
         self.assertFalse(TranslationPipeline._keep_text_block(japanese))
         self.assertTrue(TranslationPipeline._keep_text_block(confident_latin))
+        self.assertFalse(TranslationPipeline._keep_refinement_candidate(japanese))
+
+    def test_overlapping_duplicate_readings_keep_the_strongest_box(self) -> None:
+        first = RecognizedRegion(
+            bbox=BoundingBox(x=0.1, y=0.1, width=0.1, height=0.5),
+            source_text="エミリア",
+            confidence=0.94,
+            orientation="vertical",
+        )
+        duplicate = replace(
+            first,
+            bbox=BoundingBox(x=0.105, y=0.11, width=0.095, height=0.48),
+            source_text="エミリ了",
+            confidence=0.62,
+        )
+        adjacent = replace(
+            first,
+            bbox=BoundingBox(x=0.22, y=0.1, width=0.1, height=0.5),
+            source_text="別の列",
+            confidence=0.9,
+        )
+
+        retained = TranslationPipeline._deduplicate_overlapping_regions(
+            [duplicate, adjacent, first]
+        )
+
+        self.assertEqual(len(retained), 2)
+        self.assertIn(first, retained)
+        self.assertIn(adjacent, retained)
+
+    def test_merged_block_retains_each_source_segment_box(self) -> None:
+        right_box = BoundingBox(x=0.22, y=0.1, width=0.08, height=0.5)
+        left_box = BoundingBox(x=0.12, y=0.1, width=0.08, height=0.5)
+        regions = [
+            RecognizedRegion(
+                bbox=right_box,
+                source_text="右列",
+                source_segment_bboxes=(right_box,),
+                confidence=0.9,
+                orientation="vertical",
+            ),
+            RecognizedRegion(
+                bbox=left_box,
+                source_text="左列",
+                source_segment_bboxes=(left_box,),
+                confidence=0.9,
+                orientation="vertical",
+            ),
+        ]
+
+        merged = TranslationPipeline._merge_vertical_block(regions)
+
+        self.assertEqual(merged.source_segments, ("右列", "左列"))
+        self.assertEqual(merged.source_segment_bboxes, (right_box, left_box))
 
     def test_uncorroborated_low_confidence_manga_ocr_is_filtered(self) -> None:
         hallucination = RecognizedRegion(
