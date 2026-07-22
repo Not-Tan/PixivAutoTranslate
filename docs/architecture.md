@@ -13,8 +13,9 @@ Pixiv DOM
        -> merge vertical lines into blocks
        -> reading order -> selective full-block Manga OCR
        -> translation -> container detection -> text mask
-       -> inpainting/cover -> fitted English typesetting -> PNG
-  -> GET /v1/jobs/{id}/events (SSE progress and result)
+       -> safe mask cleanup/cover -> fitted English typesetting -> PNG
+  -> GET /v1/jobs/{id} (authoritative protocol-v2 polling snapshot)
+  -> GET /v1/jobs/{id}/events (diagnostic/backward-compatible SSE)
   -> GET /v1/jobs/{id}/rendered (cleaned/typeset PNG)
   -> raster overlay, with normalized DOM regions as fallback
 ```
@@ -28,6 +29,13 @@ disabled or the rendered endpoint cannot be loaded; it also keeps the response
 contract useful to future canvas and editing interfaces.
 
 ## Contracts
+
+`POST /v1/jobs` returns `protocol_version: 2` plus status, events, and rendered
+artifact URLs. The authoritative status response includes the current `stage`,
+`message`, `progress`, monotonically increasing `revision`, UTC `updated_at`, and
+either a terminal `result` or `error`. Every transition changes the revision.
+The extension polls immediately and at 750-millisecond intervals with a
+three-second request timeout; it does not use SSE for control flow.
 
 Each completed job returns the original image dimensions and ordered regions:
 
@@ -49,7 +57,7 @@ Each completed job returns the original image dimensions and ordered regions:
       "orientation": "vertical",
       "recognition_provider": "mangaocr",
       "bubble_bbox": { "x": 0.14, "y": 0.12, "width": 0.25, "height": 0.7 },
-      "cleanup_mode": "inpaint",
+      "cleanup_mode": "masked",
       "text_mask_pixels": 8132,
       "typeset_font_size": 22
     }
@@ -118,9 +126,9 @@ parallel borders identify rectangular narration panels; thresholded light-region
 components identify conservative speech-bubble interiors. The chosen container
 becomes `bubble_bbox`. Local foreground/background contrast produces a glyph
 mask, morphological closing joins stroke fragments, and dilation covers
-anti-aliased edges. OpenCV Telea inpainting removes masked text. If a reliable
-container is not found, the renderer uses `overlay_bbox` with an opaque rounded
-cover, avoiding destructive inpainting over detailed art.
+anti-aliased edges. The renderer replaces only masked pixels with the detected
+container color. If a reliable container is not found, it uses `overlay_bbox`
+with an opaque rounded cover, avoiding destructive edits over detailed art.
 
 The server typesetter normalizes translated whitespace, preserves complete
 words, and binary-searches for the largest TrueType font that fits the padded
@@ -142,13 +150,20 @@ translation time. The server logs a structured source/translation report, and
 the content script exposes equivalent tables in the Pixiv page's developer
 console, including the recognition provider chosen for each block.
 
+Job execution is bounded by a 600-second watchdog. The store attaches the result
+and rendered PNG before publishing the `completed` revision. Structured rotating
+logs under `.cache/logs` are scheduled only after state publication and execute
+off the event loop, so blocked or failed diagnostics cannot conceal a terminal
+snapshot. A PNG fetch/decode failure is separately bounded to ten seconds in the
+extension and resolves to DOM regions with a non-blocking warning.
+
 `TranslationRunner` owns a one-permit semaphore around cache lookup and pipeline
 execution. This prevents auto-translate from running multiple CPU-heavy images at
-once. Successful results are persisted as versioned JSON by a namespaced SHA-256
-content hash and indexed by source URL in memory. Duplicate jobs that arrived
-while the first was running wait for it, then reuse its cached result. PNG bytes
-are job artifacts rather than part of the JSON cache; after a restart, cached OCR
-and translations are rasterized again without rerunning either model.
+once. Successful results are persisted as versioned JSON plus a rendered PNG by
+a namespaced SHA-256 content hash and indexed by source URL in memory. Duplicate
+jobs that arrived while the first was running wait for it, then reuse both the
+cached result and its PNG without rerunning OCR, translation, cleanup, or
+typesetting.
 
 ## Implemented backend providers
 
@@ -165,8 +180,9 @@ models lazily:
 - `mock` translation returns a clearly marked placeholder.
 - `ollama` sends all ordered page regions together and validates structured JSON
   before mapping translations back to boxes. Its URL is restricted to loopback.
-- Optional `cleanup` uses OpenCV for container analysis, contrast masks, Telea
-  inpainting, and Pillow for fitted TrueType typesetting and PNG encoding.
+- Optional `cleanup` uses bounded NumPy/Pillow operations for container analysis,
+  contrast masks, background replacement, fitted TrueType typesetting, and PNG
+  encoding. It does not start OpenCV native workers alongside PaddleOCR.
 
 `TextExtractor`, `BlockRefiner`, `Translator`, and the raster renderer remain
 separate boundaries, so another detector, manga recognizer, language-model
