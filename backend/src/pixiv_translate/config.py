@@ -34,6 +34,9 @@ class Settings:
     manga_ocr_force_cpu: bool
     manga_ocr_confidence_threshold: float
     manga_ocr_padding_ratio: float
+    raster_rendering_enabled: bool
+    typesetting_font_path: str | None
+    inpaint_radius: int
     target_language: str
     ollama_url: str
     ollama_model: str
@@ -70,6 +73,13 @@ class Settings:
             manga_ocr_padding_ratio=float(
                 os.getenv("PIXIV_AT_MANGA_OCR_PADDING_RATIO", "0.01")
             ),
+            raster_rendering_enabled=_boolean(
+                "PIXIV_AT_RASTER_RENDERING_ENABLED", False
+            ),
+            typesetting_font_path=(
+                os.getenv("PIXIV_AT_TYPESETTING_FONT_PATH", "").strip() or None
+            ),
+            inpaint_radius=int(os.getenv("PIXIV_AT_INPAINT_RADIUS", "3")),
             target_language=os.getenv("PIXIV_AT_TARGET_LANGUAGE", "English").strip()
             or "English",
             ollama_url=os.getenv("PIXIV_AT_OLLAMA_URL", "http://127.0.0.1:11434").strip(),
@@ -109,6 +119,8 @@ class Settings:
                 "PIXIV_AT_MANGA_OCR_ENABLED requires "
                 "PIXIV_AT_OCR_PROVIDER=paddleocr."
             )
+        if not 1 <= settings.inpaint_radius <= 15:
+            raise ValueError("PIXIV_AT_INPAINT_RADIUS must be between 1 and 15.")
         if not settings.ollama_keep_alive:
             raise ValueError("PIXIV_AT_OLLAMA_KEEP_ALIVE cannot be empty.")
         return settings
