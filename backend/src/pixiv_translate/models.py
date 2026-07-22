@@ -40,11 +40,30 @@ class TextRegion(BaseModel):
     orientation: Literal["vertical", "horizontal", "unknown"] = "unknown"
 
 
+class PerformanceDiagnostics(BaseModel):
+    """Wall-clock and provider-reported durations, expressed in milliseconds."""
+
+    image_download_ms: float | None = Field(default=None, ge=0)
+    image_decode_ms: float | None = Field(default=None, ge=0)
+    ocr_model_load_ms: float | None = Field(default=None, ge=0)
+    ocr_detection_ms: float | None = Field(default=None, ge=0)
+    ocr_recognition_ms: float | None = Field(default=None, ge=0)
+    ocr_other_ms: float | None = Field(default=None, ge=0)
+    ocr_total_ms: float | None = Field(default=None, ge=0)
+    translation_total_ms: float | None = Field(default=None, ge=0)
+    ollama_total_ms: float | None = Field(default=None, ge=0)
+    ollama_model_load_ms: float | None = Field(default=None, ge=0)
+    ollama_prompt_eval_ms: float | None = Field(default=None, ge=0)
+    ollama_eval_ms: float | None = Field(default=None, ge=0)
+    backend_pipeline_ms: float | None = Field(default=None, ge=0)
+
+
 class TranslationResult(BaseModel):
     image_width: int = Field(gt=0)
     image_height: int = Field(gt=0)
     source_url: str | None = None
     regions: list[TextRegion]
+    diagnostics: PerformanceDiagnostics = Field(default_factory=PerformanceDiagnostics)
 
 
 class JobEvent(BaseModel):
