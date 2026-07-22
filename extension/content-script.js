@@ -14,6 +14,7 @@ class ImageOverlay {
     this.image = image;
     this.rasterObjectUrl = null;
     this.jobWatcher = null;
+    this.jobToken = 0;
     this.host = document.createElement("div");
     this.host.dataset.pixivAutoTranslate = "overlay";
     this.shadow = this.host.attachShadow({ mode: "closed" });
@@ -28,6 +29,8 @@ class ImageOverlay {
           color: white; font: 600 12px/1.35 system-ui, sans-serif;
           box-shadow: 0 2px 10px rgba(0, 0, 0, .25);
         }
+        .status.warning { top: auto; bottom: 8px; background: rgba(146, 64, 14, .9); font-weight: 500; }
+        .status.error { background: rgba(153, 27, 27, .92); }
         .region {
           position: absolute; display: flex; align-items: center; justify-content: center;
           box-sizing: border-box; overflow: hidden;
@@ -70,40 +73,46 @@ class ImageOverlay {
   }
 
   setProgress(event) {
+    this.status.className = "status";
     const percent = Math.round((event.progress || 0) * 100);
     this.status.textContent = `${event.message || event.stage} (${percent}%)`;
   }
 
-  async render(result, renderedUrl = null) {
+  async render(result, renderedUrl = null, jobToken = this.jobToken) {
+    if (!this.isCurrentJob(jobToken)) return;
     this.root.querySelectorAll(".region").forEach((node) => node.remove());
     this.root.querySelector(".raster")?.remove();
     this.revokeRasterUrl();
     if (result.rendered_image_available && renderedUrl) {
-      this.status.classList.remove("hidden");
+      this.status.className = "status";
       this.status.textContent = "Loading cleaned translation...";
-      try {
-        const response = await fetch(renderedUrl, { cache: "no-store" });
-        if (!response.ok) throw new Error(`Rendered image request failed (${response.status}).`);
-        const imageBlob = await response.blob();
-        const raster = document.createElement("img");
-        raster.className = "raster";
-        raster.alt = "Cleaned and typeset translation";
-        this.rasterObjectUrl = URL.createObjectURL(imageBlob);
-        raster.src = this.rasterObjectUrl;
-        await raster.decode();
-        if (!this.host.isConnected) {
-          this.revokeRasterUrl();
-          return;
-        }
-        this.root.prepend(raster);
-        this.status.classList.add("hidden");
-        return;
-      } catch (error) {
-        console.warn("[Pixiv AutoTranslate] Raster display failed; using DOM overlays.", error);
-        this.revokeRasterUrl();
-      }
     }
+    const display = await globalThis.PixivAutoTranslateRaster.resolveDisplay(
+      result,
+      renderedUrl,
+      { imageFactory: () => document.createElement("img") }
+    );
+    if (!this.isCurrentJob(jobToken)) {
+      if (display.objectUrl) URL.revokeObjectURL(display.objectUrl);
+      return;
+    }
+    if (display.mode === "raster") {
+      this.rasterObjectUrl = display.objectUrl;
+      this.root.prepend(display.image);
+      this.status.classList.add("hidden");
+      return;
+    }
+    if (display.error) {
+      console.warn(
+        "[Pixiv AutoTranslate] Raster display failed; using DOM overlays.",
+        display.error
+      );
+    }
+    this.revokeRasterUrl();
+    this.renderDomRegions(result, display.warning);
+  }
 
+  renderDomRegions(result, warning = null) {
     for (const region of result.regions || []) {
       const node = document.createElement("div");
       node.className = "region";
@@ -125,7 +134,12 @@ class ImageOverlay {
       });
       this.root.append(node);
     }
-    this.status.classList.add("hidden");
+    if (warning) {
+      this.status.className = "status warning";
+      this.status.textContent = warning;
+    } else {
+      this.status.classList.add("hidden");
+    }
     requestAnimationFrame(() => this.fitRegions());
   }
 
@@ -135,13 +149,29 @@ class ImageOverlay {
     this.rasterObjectUrl = null;
   }
 
-  replaceJobWatcher(watcher) {
+  beginJob() {
     this.jobWatcher?.cancel();
+    this.jobWatcher = null;
+    this.jobToken += 1;
+    return this.jobToken;
+  }
+
+  installJobWatcher(jobToken, watcher) {
+    if (!this.isCurrentJob(jobToken)) {
+      watcher.cancel();
+      return;
+    }
     this.jobWatcher = watcher;
   }
 
-  clearJobWatcher(watcher) {
-    if (this.jobWatcher === watcher) this.jobWatcher = null;
+  clearJobWatcher(jobToken, watcher) {
+    if (this.isCurrentJob(jobToken) && this.jobWatcher === watcher) {
+      this.jobWatcher = null;
+    }
+  }
+
+  isCurrentJob(jobToken) {
+    return this.jobToken === jobToken && this.host.isConnected;
   }
 
   fitRegions() {
@@ -156,12 +186,13 @@ class ImageOverlay {
   }
 
   fail(message) {
+    this.status.className = "status error";
     this.status.textContent = message;
-    this.status.style.background = "rgba(153, 27, 27, .92)";
   }
 
   destroy() {
     this.resizeObserver.disconnect();
+    this.jobToken += 1;
     this.jobWatcher?.cancel();
     this.jobWatcher = null;
     this.revokeRasterUrl();
@@ -180,49 +211,65 @@ async function translateImage(image, force = false) {
   const overlay = controllers.get(image) || new ImageOverlay(image);
   controllers.set(image, overlay);
   overlay.status.classList.remove("hidden");
+  overlay.status.className = "status";
   overlay.status.textContent = "Fetching source image...";
+  const jobToken = overlay.beginJob();
 
-  const response = await chrome.runtime.sendMessage({
-    type: "PIXIV_AT_SUBMIT_IMAGE",
-    imageUrl,
-  });
-
-  if (!response?.ok) {
-    overlay.fail(response?.error || "Could not submit this image.");
+  let response;
+  try {
+    response = await chrome.runtime.sendMessage({
+      type: "PIXIV_AT_SUBMIT_IMAGE",
+      imageUrl,
+    });
+  } catch (_error) {
+    if (overlay.isCurrentJob(jobToken)) {
+      overlay.fail(
+        "The extension was reloaded or its service worker is unavailable. Reload this Pixiv tab, then try again."
+      );
+    }
     return;
   }
 
-  watchJob(response.job, overlay);
+  if (!overlay.isCurrentJob(jobToken)) return;
+
+  if (!response?.ok) {
+    overlay.fail(
+      response?.error ||
+        "The extension service worker did not respond. Reload this Pixiv tab, then try again."
+    );
+    return;
+  }
+
+  watchJob(response.job, overlay, jobToken);
 }
 
-function watchJob(job, overlay) {
+function watchJob(job, overlay, jobToken) {
   const backend = settings.backendUrl.replace(/\/$/, "");
-  overlay.jobWatcher?.cancel();
   let watcher;
   watcher = globalThis.PixivAutoTranslateJobs.createJobWatcher({
     backendUrl: backend,
     job,
     onProgress(event) {
-      if (overlay.jobWatcher !== watcher) return;
+      if (!overlay.isCurrentJob(jobToken) || overlay.jobWatcher !== watcher) return;
       overlay.setProgress(event);
       if (event.stage === "recognizing") logOcrDiagnostics(event.payload);
     },
     onCompleted(result) {
-      if (overlay.jobWatcher !== watcher) return;
-      overlay.clearJobWatcher(watcher);
+      if (!overlay.isCurrentJob(jobToken) || overlay.jobWatcher !== watcher) return;
+      overlay.clearJobWatcher(jobToken, watcher);
       logDiagnostics(result);
       const renderedUrl = job.rendered_url
         ? `${backend}${job.rendered_url}`
         : null;
-      void overlay.render(result, renderedUrl);
+      void overlay.render(result, renderedUrl, jobToken);
     },
     onFailed(message) {
-      if (overlay.jobWatcher !== watcher) return;
-      overlay.clearJobWatcher(watcher);
+      if (!overlay.isCurrentJob(jobToken) || overlay.jobWatcher !== watcher) return;
+      overlay.clearJobWatcher(jobToken, watcher);
       overlay.fail(message || "Translation failed.");
     },
   });
-  overlay.replaceJobWatcher(watcher);
+  overlay.installJobWatcher(jobToken, watcher);
 }
 
 function logOcrDiagnostics(payload) {
