@@ -14,6 +14,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.model_cache_dir, ".models")
         self.assertEqual(settings.ocr_detection_max_side, 1920)
         self.assertEqual(settings.ocr_recognition_batch_size, 8)
+        self.assertEqual(settings.ocr_recognition_model, "PP-OCRv5_server_rec")
         self.assertFalse(settings.manga_ocr_enabled)
         self.assertEqual(settings.manga_ocr_model, "kha-white/manga-ocr-base")
         self.assertEqual(settings.manga_ocr_confidence_threshold, 0.78)
@@ -21,13 +22,12 @@ class SettingsTest(unittest.TestCase):
         self.assertIsNone(settings.typesetting_font_path)
         self.assertEqual(settings.inpaint_radius, 3)
         self.assertEqual(settings.ollama_keep_alive, "30m")
-        self.assertEqual(settings.ollama_fast_model, "qwen2.5:1.5b-instruct-q4_K_M")
-        self.assertEqual(settings.ollama_quality_model, "translategemma:4b")
+        self.assertEqual(settings.ollama_model, "translategemma:4b")
         self.assertEqual(settings.result_cache_dir, ".cache/results")
         self.assertEqual(settings.log_dir, ".cache/logs")
         self.assertEqual(settings.job_timeout_seconds, 600)
 
-    def test_legacy_ollama_model_configures_quality_mode(self) -> None:
+    def test_ollama_model_configures_the_single_translation_model(self) -> None:
         with patch.dict(
             os.environ,
             {
@@ -37,8 +37,7 @@ class SettingsTest(unittest.TestCase):
             clear=True,
         ):
             settings = Settings.from_env()
-        self.assertEqual(settings.ollama_quality_model, "legacy-quality")
-        self.assertEqual(settings.ollama_fast_model, "qwen2.5:1.5b-instruct-q4_K_M")
+        self.assertEqual(settings.ollama_model, "legacy-quality")
 
     def test_invalid_manga_ocr_boolean_is_rejected(self) -> None:
         with patch.dict(
