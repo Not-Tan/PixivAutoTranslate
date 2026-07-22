@@ -6,7 +6,13 @@ from typing import Awaitable, Callable
 
 from PIL import Image, UnidentifiedImageError
 
-from .models import JobStage, PerformanceDiagnostics, TextRegion, TranslationResult
+from .models import (
+    BoundingBox,
+    JobStage,
+    PerformanceDiagnostics,
+    TextRegion,
+    TranslationResult,
+)
 from .ocr import MockTextExtractor, RecognizedRegion, TextExtractor
 from .translators import MockTranslator, Translator
 
@@ -40,15 +46,20 @@ class TranslationPipeline:
 
         await on_progress(JobStage.DETECTING, "Detecting manga text regions", 0.15, None)
         extraction = await self.extractor.extract(image)
-        regions = extraction.regions
-        ordered = self._japanese_reading_order(regions)
+        raw_regions = extraction.regions
+        text_blocks = self._group_vertical_text_blocks(raw_regions)
+        ordered = self._japanese_reading_order(text_blocks)
 
         await on_progress(
             JobStage.RECOGNIZING,
-            f"Recognized {len(ordered)} text region(s)",
+            (
+                f"Recognized {len(raw_regions)} OCR region(s) into "
+                f"{len(ordered)} text block(s)"
+            ),
             0.45,
             {
-                "region_count": len(ordered),
+                "region_count": len(raw_regions),
+                "block_count": len(ordered),
                 "ocr_timings_ms": {
                     "model_load": extraction.timings.model_load_ms,
                     "detection": extraction.timings.detection_ms,
@@ -61,6 +72,19 @@ class TranslationPipeline:
                         "text": region.source_text,
                         "confidence": region.confidence,
                         "orientation": region.orientation,
+                        "bbox": region.bbox.model_dump(),
+                    }
+                    for region in raw_regions
+                ],
+                "text_blocks": [
+                    {
+                        "text": region.source_text,
+                        "segments": list(
+                            region.source_segments or (region.source_text,)
+                        ),
+                        "confidence": region.confidence,
+                        "orientation": region.orientation,
+                        "bbox": region.bbox.model_dump(),
                     }
                     for region in ordered
                 ],
@@ -85,6 +109,9 @@ class TranslationPipeline:
                 id=f"region-{index + 1}",
                 bbox=region.bbox,
                 source_text=region.source_text,
+                source_segments=list(
+                    region.source_segments or (region.source_text,)
+                ),
                 translated_text=translated,
                 confidence=region.confidence,
                 orientation=region.orientation,
@@ -115,6 +142,185 @@ class TranslationPipeline:
             regions=result_regions,
             diagnostics=diagnostics,
         )
+
+    @classmethod
+    def _group_vertical_text_blocks(
+        cls,
+        regions: list[RecognizedRegion],
+    ) -> list[RecognizedRegion]:
+        """Merge connected vertical OCR columns while leaving distinct panels apart."""
+        vertical = [region for region in regions if region.orientation == "vertical"]
+        grouped = [region for region in regions if region.orientation != "vertical"]
+        unvisited = set(range(len(vertical)))
+
+        while unvisited:
+            root = min(unvisited)
+            unvisited.remove(root)
+            component_indices = [root]
+            pending = [root]
+
+            while pending:
+                current = pending.pop()
+                neighbors = [
+                    candidate
+                    for candidate in unvisited
+                    if cls._vertical_regions_are_neighbors(
+                        vertical[current], vertical[candidate]
+                    )
+                ]
+                for candidate in neighbors:
+                    unvisited.remove(candidate)
+                    component_indices.append(candidate)
+                    pending.append(candidate)
+
+            component = [vertical[index] for index in component_indices]
+            grouped.append(
+                component[0]
+                if len(component) == 1
+                else cls._merge_vertical_block(component)
+            )
+
+        return grouped
+
+    @staticmethod
+    def _vertical_regions_are_neighbors(
+        first: RecognizedRegion,
+        second: RecognizedRegion,
+    ) -> bool:
+        first_right = first.bbox.x + first.bbox.width
+        second_right = second.bbox.x + second.bbox.width
+        first_bottom = first.bbox.y + first.bbox.height
+        second_bottom = second.bbox.y + second.bbox.height
+
+        horizontal_overlap = min(first_right, second_right) - max(
+            first.bbox.x, second.bbox.x
+        )
+        vertical_overlap = min(first_bottom, second_bottom) - max(
+            first.bbox.y, second.bbox.y
+        )
+
+        # Split OCR fragments from the same vertical column can be stacked.
+        if horizontal_overlap >= min(first.bbox.width, second.bbox.width) * 0.5:
+            vertical_gap = max(
+                0.0,
+                max(first.bbox.y, second.bbox.y)
+                - min(first_bottom, second_bottom),
+            )
+            max_vertical_gap = min(
+                0.04,
+                max(0.015, min(first.bbox.height, second.bbox.height) * 0.35),
+            )
+            return vertical_gap <= max_vertical_gap
+
+        overlap_ratio = vertical_overlap / min(
+            first.bbox.height, second.bbox.height
+        )
+        if overlap_ratio < 0.45:
+            return False
+
+        horizontal_gap = max(
+            0.0,
+            max(first.bbox.x, second.bbox.x) - min(first_right, second_right),
+        )
+        max_horizontal_gap = min(
+            0.035,
+            max(0.012, min(first.bbox.width, second.bbox.width) * 0.75),
+        )
+        return horizontal_gap <= max_horizontal_gap
+
+    @classmethod
+    def _merge_vertical_block(
+        cls,
+        regions: list[RecognizedRegion],
+    ) -> RecognizedRegion:
+        ordered = cls._vertical_block_reading_order(regions)
+        segments = tuple(
+            segment
+            for region in ordered
+            for segment in (region.source_segments or (region.source_text,))
+        )
+        left = min(region.bbox.x for region in regions)
+        top = min(region.bbox.y for region in regions)
+        right = min(
+            1.0,
+            max(region.bbox.x + region.bbox.width for region in regions),
+        )
+        bottom = min(
+            1.0,
+            max(region.bbox.y + region.bbox.height for region in regions),
+        )
+        weights = [max(1, len(region.source_text)) for region in ordered]
+        confidence = sum(
+            region.confidence * weight
+            for region, weight in zip(ordered, weights, strict=True)
+        ) / sum(weights)
+        return RecognizedRegion(
+            bbox=BoundingBox(
+                x=left,
+                y=top,
+                width=right - left,
+                height=bottom - top,
+            ),
+            source_text="\n".join(segments),
+            source_segments=segments,
+            confidence=confidence,
+            orientation="vertical",
+        )
+
+    @classmethod
+    def _vertical_block_reading_order(
+        cls,
+        regions: list[RecognizedRegion],
+    ) -> list[RecognizedRegion]:
+        columns: list[list[RecognizedRegion]] = []
+        for region in sorted(regions, key=cls._horizontal_center, reverse=True):
+            column = next(
+                (
+                    existing
+                    for existing in columns
+                    if any(
+                        cls._same_vertical_column(region, member)
+                        for member in existing
+                    )
+                ),
+                None,
+            )
+            if column is None:
+                columns.append([region])
+            else:
+                column.append(region)
+
+        columns.sort(
+            key=lambda column: sum(cls._horizontal_center(item) for item in column)
+            / len(column),
+            reverse=True,
+        )
+        return [
+            region
+            for column in columns
+            for region in sorted(column, key=lambda item: item.bbox.y)
+        ]
+
+    @staticmethod
+    def _same_vertical_column(
+        first: RecognizedRegion,
+        second: RecognizedRegion,
+    ) -> bool:
+        overlap = min(
+            first.bbox.x + first.bbox.width,
+            second.bbox.x + second.bbox.width,
+        ) - max(first.bbox.x, second.bbox.x)
+        if overlap >= min(first.bbox.width, second.bbox.width) * 0.5:
+            return True
+        center_distance = abs(
+            TranslationPipeline._horizontal_center(first)
+            - TranslationPipeline._horizontal_center(second)
+        )
+        return center_distance <= max(first.bbox.width, second.bbox.width) * 0.35
+
+    @staticmethod
+    def _horizontal_center(region: RecognizedRegion) -> float:
+        return region.bbox.x + region.bbox.width / 2
 
     @staticmethod
     def _japanese_reading_order(regions: list[RecognizedRegion]) -> list[RecognizedRegion]:
