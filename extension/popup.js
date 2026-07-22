@@ -10,6 +10,8 @@ const fields = {
   showTranslations: document.querySelector("#showTranslations"),
 };
 const status = document.querySelector("#status");
+document.querySelector("#version").textContent =
+  `Version ${chrome.runtime.getManifest().version} | protocol 2`;
 
 async function activeTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -42,8 +44,12 @@ document.querySelector("#translateVisible").addEventListener("click", async () =
     status.textContent = "Open a Pixiv page first.";
     return;
   }
-  await chrome.tabs.sendMessage(tab.id, { type: "PIXIV_AT_TRANSLATE_VISIBLE" });
-  status.textContent = "Translation requested.";
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: "PIXIV_AT_TRANSLATE_VISIBLE" });
+    status.textContent = "Translation requested.";
+  } catch (_error) {
+    status.textContent = "Reload this Pixiv tab, then try again.";
+  }
 });
 
 void chrome.storage.local.get(DEFAULT_SETTINGS).then((saved) => {
@@ -51,4 +57,3 @@ void chrome.storage.local.get(DEFAULT_SETTINGS).then((saved) => {
   fields.autoTranslate.checked = saved.autoTranslate;
   fields.showTranslations.checked = saved.showTranslations;
 });
-
