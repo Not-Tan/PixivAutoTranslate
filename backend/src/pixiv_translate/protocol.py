@@ -1,3 +1,3 @@
-BACKEND_VERSION = "0.4.0"
-CACHE_PIPELINE_REVISION = "adaptive-background-covers-v4"
+BACKEND_VERSION = "0.4.1"
+CACHE_PIPELINE_REVISION = "verified-ocr-glossary-v5"
 PROTOCOL_VERSION = 3
