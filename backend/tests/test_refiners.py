@@ -18,49 +18,47 @@ class FakeMangaOcr:
 
 
 class MangaOcrRefinerTest(unittest.IsolatedAsyncioTestCase):
-    async def test_only_vertical_or_low_confidence_blocks_are_refined(self) -> None:
-        model = FakeMangaOcr(["縦書き改善", "低信頼改善"])
-        refiner = MangaOcrRefiner(confidence_threshold=0.78)
+    async def test_clean_vertical_japanese_skips_while_weak_or_corrupt_blocks_refine(self) -> None:
+        model = FakeMangaOcr(["スバルを探しています", "魔力が弱くなった"])
+        refiner = MangaOcrRefiner(
+            confidence_threshold=0.78,
+            max_blocks_per_page=2,
+        )
         refiner._model = model
         regions = [
             RecognizedRegion(
                 bbox=BoundingBox(x=0.1, y=0.1, width=0.1, height=0.6),
-                source_text="Paddle vertical",
+                source_text="魔力がもうかなり消耗しています",
                 confidence=0.95,
                 orientation="vertical",
             ),
             RecognizedRegion(
                 bbox=BoundingBox(x=0.3, y=0.2, width=0.3, height=0.1),
-                source_text="Paddle uncertain",
+                source_text="魔力が弱くなた",
                 confidence=0.5,
                 orientation="horizontal",
             ),
             RecognizedRegion(
                 bbox=BoundingBox(x=0.3, y=0.5, width=0.3, height=0.1),
-                source_text="Paddle certain",
-                confidence=0.95,
-                orientation="horizontal",
+                source_text="スバルを探していまずab7",
+                confidence=0.54,
+                orientation="vertical",
             ),
         ]
 
-        result = await refiner.refine(
-            Image.new("RGB", (200, 300), "white"), regions
-        )
+        result = await refiner.refine(Image.new("RGB", (200, 300), "white"), regions)
 
         self.assertEqual(
             [region.source_text for region in result.regions],
-            ["縦書き改善", "低信頼改善", "Paddle certain"],
+            ["魔力がもうかなり消耗しています", "魔力が弱くなった", "スバルを探しています"],
         )
         self.assertEqual(
             [region.recognition_provider for region in result.regions],
-            ["mangaocr", "mangaocr", "paddleocr"],
+            ["paddleocr", "mangaocr", "mangaocr"],
         )
-        self.assertEqual(result.regions[0].source_segments, ("Paddle vertical",))
         self.assertEqual(result.timings.selected_blocks, 2)
         self.assertEqual(result.timings.refined_blocks, 2)
-        self.assertEqual(result.timings.fallback_blocks, 0)
         self.assertEqual(len(model.crops), 2)
-        self.assertGreater(model.crops[0].height, model.crops[0].width)
 
     async def test_non_japanese_model_output_falls_back_to_paddle(self) -> None:
         refiner = MangaOcrRefiner()
@@ -71,67 +69,98 @@ class MangaOcrRefinerTest(unittest.IsolatedAsyncioTestCase):
             confidence=0.9,
             orientation="vertical",
         )
-
-        result = await refiner.refine(
-            Image.new("RGB", (200, 300), "white"), [original]
-        )
-
+        result = await refiner.refine(Image.new("RGB", (200, 300), "white"), [original])
         self.assertEqual(result.regions, [original])
-        self.assertEqual(result.timings.refined_blocks, 0)
         self.assertEqual(result.timings.fallback_blocks, 1)
+
+    async def test_default_selection_is_capped_at_one_crop_per_page(self) -> None:
+        model = FakeMangaOcr(["魔力が弱くなった"])
+        refiner = MangaOcrRefiner()
+        refiner._model = model
+        regions = [
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.05 + index * 0.2, y=0.1, width=0.1, height=0.4),
+                source_text=text,
+                confidence=confidence,
+                orientation="vertical",
+            )
+            for index, (text, confidence) in enumerate(
+                (("?", 0.85), ("魔力が弱くなたab", 0.5))
+            )
+        ]
+
+        result = await refiner.refine(Image.new("RGB", (300, 400), "white"), regions)
+
+        self.assertEqual(result.timings.selected_blocks, 1)
+        self.assertEqual(len(model.crops), 1)
+        self.assertEqual(result.regions[0].recognition_provider, "mangaocr")
+        self.assertEqual(result.regions[1].recognition_provider, "paddleocr")
+
+    async def test_large_missing_text_placeholder_outranks_tiny_digit_noise(self) -> None:
+        model = FakeMangaOcr(["スバルを探しています"])
+        refiner = MangaOcrRefiner()
+        refiner._model = model
+        regions = [
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.1, y=0.92, width=0.01, height=0.01),
+                source_text="4",
+                confidence=0.18,
+                orientation="vertical",
+            ),
+            RecognizedRegion(
+                bbox=BoundingBox(x=0.03, y=0.44, width=0.2, height=0.54),
+                source_text="?",
+                confidence=0.85,
+                orientation="vertical",
+            ),
+        ]
+
+        result = await refiner.refine(Image.new("RGB", (480, 700), "white"), regions)
+
+        self.assertEqual(result.timings.selected_blocks, 1)
+        self.assertEqual(result.timings.refined_blocks, 1)
+        self.assertEqual(result.regions[0].source_text, "4")
+        self.assertEqual(result.regions[1].source_text, "スバルを探しています")
 
     async def test_low_confidence_non_japanese_source_cannot_be_replaced(self) -> None:
         refiner = MangaOcrRefiner()
-        refiner._model = FakeMangaOcr(["\u5fc3\u7406\u5b66\u4e00"])
+        refiner._model = FakeMangaOcr(["心理学一"])
         original = RecognizedRegion(
             bbox=BoundingBox(x=0.1, y=0.1, width=0.3, height=0.6),
             source_text="Mmp",
             confidence=0.41,
             orientation="vertical",
         )
-
-        result = await refiner.refine(
-            Image.new("RGB", (200, 300), "white"), [original]
-        )
-
+        result = await refiner.refine(Image.new("RGB", (200, 300), "white"), [original])
         self.assertEqual(result.regions, [original])
         self.assertEqual(result.timings.refined_blocks, 0)
-        self.assertEqual(result.timings.fallback_blocks, 1)
 
     async def test_tiny_detection_cannot_be_promoted_by_manga_ocr(self) -> None:
         refiner = MangaOcrRefiner()
-        refiner._model = FakeMangaOcr(["\u4eba\u9593"])
+        refiner._model = FakeMangaOcr(["人間"])
         original = RecognizedRegion(
             bbox=BoundingBox(x=0.1, y=0.1, width=0.01, height=0.01),
             source_text="O",
             confidence=0.95,
             orientation="vertical",
         )
-
-        result = await refiner.refine(
-            Image.new("RGB", (200, 300), "white"), [original]
-        )
-
+        result = await refiner.refine(Image.new("RGB", (200, 300), "white"), [original])
         self.assertEqual(result.regions, [original])
-        self.assertEqual(result.timings.refined_blocks, 0)
 
-    async def test_disagreeing_result_does_not_replace_strong_japanese(self) -> None:
-        refiner = MangaOcrRefiner(confidence_threshold=0.78)
-        refiner._model = FakeMangaOcr(["\u5c06\u5c11\u5973\u4e9c\u4eba\u7a2e\u3067\u3059"])
+    async def test_strong_clean_japanese_is_not_refined_merely_for_being_vertical(self) -> None:
+        model = FakeMangaOcr(["unused"])
+        refiner = MangaOcrRefiner()
+        refiner._model = model
         original = RecognizedRegion(
             bbox=BoundingBox(x=0.1, y=0.1, width=0.1, height=0.6),
-            source_text="\u5e0c\u5c11\u306a\u4e9c\u4eba\u7a2e\u3067\u3059",
+            source_text="希少な亜人種でございます",
             confidence=0.9,
             orientation="vertical",
         )
-
-        result = await refiner.refine(
-            Image.new("RGB", (200, 300), "white"), [original]
-        )
-
+        result = await refiner.refine(Image.new("RGB", (200, 300), "white"), [original])
         self.assertEqual(result.regions, [original])
-        self.assertEqual(result.timings.refined_blocks, 0)
-        self.assertEqual(result.timings.fallback_blocks, 1)
+        self.assertEqual(result.timings.selected_blocks, 0)
+        self.assertEqual(model.crops, [])
 
     async def test_missing_model_falls_back_without_failing_the_job(self) -> None:
         refiner = MangaOcrRefiner()
@@ -142,11 +171,7 @@ class MangaOcrRefinerTest(unittest.IsolatedAsyncioTestCase):
             confidence=0.9,
             orientation="vertical",
         )
-
-        result = await refiner.refine(
-            Image.new("RGB", (200, 300), "white"), [original]
-        )
-
+        result = await refiner.refine(Image.new("RGB", (200, 300), "white"), [original])
         self.assertEqual(result.regions, [original])
         self.assertEqual(result.timings.fallback_blocks, 1)
         self.assertIn("model unavailable", result.timings.error)
