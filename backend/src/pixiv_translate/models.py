@@ -40,6 +40,7 @@ class TextRegion(BaseModel):
     overlay_bbox: BoundingBox
     source_text: str
     source_segments: list[str] = Field(default_factory=list)
+    source_segment_bboxes: list[BoundingBox] = Field(default_factory=list)
     translated_text: str
     confidence: float = Field(ge=0, le=1)
     orientation: Literal["vertical", "horizontal", "unknown"] = "unknown"
@@ -47,13 +48,14 @@ class TextRegion(BaseModel):
     bubble_bbox: BoundingBox | None = None
     cleanup_mode: Literal[
         "none",
-        "inpaint",
-        "masked",
-        "covered",
-        "inpainted_outline",
-        "outlined_overlay",
+        "solid_cover",
+        "gradient_cover",
+        "inpainted_cover",
+        "fallback_cover",
     ] = "none"
-    text_mask_pixels: int | None = Field(default=None, ge=0)
+    cover_confidence: float | None = Field(default=None, ge=0, le=1)
+    covered_pixels: int | None = Field(default=None, ge=0)
+    covered_segment_count: int | None = Field(default=None, ge=0)
     typeset_font_size: int | None = Field(default=None, gt=0)
 
 
@@ -71,6 +73,7 @@ class PerformanceDiagnostics(BaseModel):
     ocr_detection_passes: int | None = Field(default=None, ge=1)
     ocr_recognition_ms: float | None = Field(default=None, ge=0)
     ocr_recognition_crops: int | None = Field(default=None, ge=0)
+    ocr_recognition_model: str | None = None
     ocr_filtered_blocks: int | None = Field(default=None, ge=0)
     ocr_other_ms: float | None = Field(default=None, ge=0)
     ocr_total_ms: float | None = Field(default=None, ge=0)
@@ -86,12 +89,12 @@ class PerformanceDiagnostics(BaseModel):
     ollama_model_load_ms: float | None = Field(default=None, ge=0)
     ollama_prompt_eval_ms: float | None = Field(default=None, ge=0)
     ollama_eval_ms: float | None = Field(default=None, ge=0)
-    translation_mode: Literal["fast", "quality"] = "fast"
     translation_model: str | None = None
     translation_model_digest: str | None = None
     translation_prompt_tokens: int | None = Field(default=None, ge=0)
     translation_output_tokens: int | None = Field(default=None, ge=0)
     translation_tokens_per_second: float | None = Field(default=None, ge=0)
+    translation_repair_count: int = Field(default=0, ge=0)
     bubble_detection_ms: float | None = Field(default=None, ge=0)
     text_mask_ms: float | None = Field(default=None, ge=0)
     cleanup_ms: float | None = Field(default=None, ge=0)
@@ -106,7 +109,6 @@ class TranslationResult(BaseModel):
     image_width: int = Field(gt=0)
     image_height: int = Field(gt=0)
     source_url: str | None = None
-    translation_mode: Literal["fast", "quality"] = "fast"
     translation_model: str = "mock"
     regions: list[TextRegion]
     rendered_image_available: bool = False
@@ -124,7 +126,7 @@ class JobEvent(BaseModel):
 
 
 class JobAccepted(BaseModel):
-    protocol_version: Literal[2] = PROTOCOL_VERSION
+    protocol_version: Literal[3] = PROTOCOL_VERSION
     id: str
     status_url: str
     events_url: str
@@ -132,7 +134,7 @@ class JobAccepted(BaseModel):
 
 
 class JobSnapshot(BaseModel):
-    protocol_version: Literal[2] = PROTOCOL_VERSION
+    protocol_version: Literal[3] = PROTOCOL_VERSION
     id: str
     stage: JobStage
     message: str
