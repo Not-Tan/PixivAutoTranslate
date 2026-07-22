@@ -39,6 +39,10 @@ class FakeRenderedPipeline:
 
     def __init__(self) -> None:
         self.calls = 0
+        self.modes = []
+
+    async def cache_identity(self, translation_mode):
+        return f"{translation_mode}:fake@digest"
 
     async def prewarm(self) -> dict[str, str]:
         return {"ocr": "ready", "manga_ocr": "disabled", "translator": "ready"}
@@ -49,8 +53,10 @@ class FakeRenderedPipeline:
         source_url,
         on_progress,
         image_download_ms=None,
+        translation_mode="fast",
     ) -> TranslationResult:
         self.calls += 1
+        self.modes.append(translation_mode)
         await on_progress(
             JobStage.DETECTING,
             "Detecting text",
@@ -58,6 +64,8 @@ class FakeRenderedPipeline:
             {"cache_hit": False},
         )
         result = completed_result(source_url)
+        result.translation_mode = translation_mode
+        result.translation_model = f"fake-{translation_mode}"
         result.diagnostics.image_download_ms = image_download_ms
         return result
 
@@ -177,6 +185,23 @@ class AppApiTest(unittest.TestCase):
         self.assertTrue(all(item["stage"] == "completed" for item in completed.values()))
         for accepted in accepted_jobs:
             self.assertEqual(self.client.get(accepted["rendered_url"]).content, PNG_BYTES)
+
+    def test_quality_mode_is_propagated_and_reported(self) -> None:
+        response = self.client.post(
+            "/v1/jobs?translation_mode=quality",
+            content=b"quality image",
+            headers={"Content-Type": "image/png"},
+        )
+        accepted = response.json()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            snapshot = self.client.get(accepted["status_url"]).json()
+            if snapshot["stage"] == "completed":
+                break
+            time.sleep(0.01)
+        self.assertEqual(snapshot["result"]["translation_mode"], "quality")
+        self.assertEqual(snapshot["result"]["translation_model"], "fake-quality")
+        self.assertIn("quality", self.pipeline.modes)
 
 
 class RenderedImageEndpointTest(unittest.IsolatedAsyncioTestCase):
