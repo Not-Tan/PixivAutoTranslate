@@ -29,6 +29,7 @@ class Settings:
     model_cache_dir: str
     ocr_detection_max_side: int
     ocr_recognition_batch_size: int
+    ocr_recognition_model: str
     manga_ocr_enabled: bool
     manga_ocr_model: str
     manga_ocr_force_cpu: bool
@@ -39,8 +40,7 @@ class Settings:
     inpaint_radius: int
     target_language: str
     ollama_url: str
-    ollama_fast_model: str
-    ollama_quality_model: str
+    ollama_model: str
     ollama_timeout_seconds: float
     ollama_keep_alive: str
     result_cache_dir: str
@@ -64,6 +64,10 @@ class Settings:
             ocr_recognition_batch_size=int(
                 os.getenv("PIXIV_AT_OCR_RECOGNITION_BATCH_SIZE", "8")
             ),
+            ocr_recognition_model=os.getenv(
+                "PIXIV_AT_OCR_RECOGNITION_MODEL", "PP-OCRv5_server_rec"
+            ).strip()
+            or "PP-OCRv5_server_rec",
             manga_ocr_enabled=_boolean("PIXIV_AT_MANGA_OCR_ENABLED", False),
             manga_ocr_model=os.getenv(
                 "PIXIV_AT_MANGA_OCR_MODEL", "kha-white/manga-ocr-base"
@@ -86,14 +90,9 @@ class Settings:
             target_language=os.getenv("PIXIV_AT_TARGET_LANGUAGE", "English").strip()
             or "English",
             ollama_url=os.getenv("PIXIV_AT_OLLAMA_URL", "http://127.0.0.1:11434").strip(),
-            ollama_fast_model=os.getenv(
-                "PIXIV_AT_OLLAMA_FAST_MODEL",
-                "qwen2.5:1.5b-instruct-q4_K_M",
-            ).strip()
-            or "qwen2.5:1.5b-instruct-q4_K_M",
-            ollama_quality_model=os.getenv(
-                "PIXIV_AT_OLLAMA_QUALITY_MODEL",
-                os.getenv("PIXIV_AT_OLLAMA_MODEL", "translategemma:4b"),
+            ollama_model=os.getenv(
+                "PIXIV_AT_OLLAMA_MODEL",
+                os.getenv("PIXIV_AT_OLLAMA_QUALITY_MODEL", "translategemma:4b"),
             ).strip()
             or "translategemma:4b",
             ollama_timeout_seconds=float(os.getenv("PIXIV_AT_OLLAMA_TIMEOUT_SECONDS", "120")),
