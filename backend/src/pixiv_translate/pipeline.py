@@ -11,6 +11,7 @@ from typing import Awaitable, Callable
 
 from PIL import Image, ImageFilter, UnidentifiedImageError
 
+from .glossary import TranslationGlossary
 from .models import (
     BoundingBox,
     JobStage,
@@ -64,11 +65,13 @@ class TranslationPipeline:
         translator: Translator | None = None,
         block_refiner: BlockRefiner | None = None,
         renderer: RasterRenderer | None = None,
+        glossary: TranslationGlossary | None = None,
     ) -> None:
         self.extractor = extractor or MockTextExtractor()
         self.translator = translator or MockTranslator()
         self.block_refiner = block_refiner
         self.renderer = renderer
+        self.glossary = glossary or TranslationGlossary()
 
     async def prewarm(self) -> dict[str, str]:
         """Load provider models before the first artwork request."""
