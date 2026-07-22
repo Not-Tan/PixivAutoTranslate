@@ -12,6 +12,10 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.ocr_provider, "mock")
         self.assertEqual(settings.translator_provider, "mock")
         self.assertEqual(settings.model_cache_dir, ".models")
+        self.assertEqual(settings.ocr_detection_max_side, 1920)
+        self.assertEqual(settings.ocr_recognition_batch_size, 8)
+        self.assertEqual(settings.ollama_keep_alive, "30m")
+        self.assertEqual(settings.result_cache_dir, ".cache/results")
 
     def test_ollama_requires_model_name(self) -> None:
         with patch.dict(
@@ -25,4 +29,3 @@ class SettingsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
