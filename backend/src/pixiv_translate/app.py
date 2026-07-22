@@ -13,16 +13,18 @@ from fastapi.responses import Response, StreamingResponse
 from .cache import ResultCache
 from .config import Settings
 from .factory import build_pipeline
+from .job_logging import configure_job_logger
 from .jobs import JobStore
 from .models import JobAccepted, JobSnapshot, JobStage
-from .runner import TranslationRunner
+from .protocol import BACKEND_VERSION, PROTOCOL_VERSION
+from .runner import RunOutcome, TranslationRunner
 
 
 settings = Settings.from_env()
 MAX_IMAGE_BYTES = settings.max_image_mb * 1024 * 1024
 store = JobStore()
 pipeline = build_pipeline(settings)
-diagnostics_logger = logging.getLogger("uvicorn.error")
+diagnostics_logger = configure_job_logger(settings.log_dir)
 active_tasks: set[asyncio.Task] = set()
 prewarm_status: dict[str, str] = {
     "ocr": "pending",
@@ -54,15 +56,13 @@ runner = TranslationRunner(pipeline, result_cache)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     prewarm_status.update(await pipeline.prewarm())
-    diagnostics_logger.info(
-        "PIXIV_AT_PREWARM %s", json.dumps(prewarm_status, ensure_ascii=False)
-    )
+    _schedule_log({"event": "prewarm", "providers": prewarm_status})
     yield
 
 
 app = FastAPI(
     title="Pixiv AutoTranslate Backend",
-    version="0.1.0",
+    version=BACKEND_VERSION,
     description="Local staged translation pipeline skeleton.",
     lifespan=lifespan,
 )
@@ -79,6 +79,8 @@ app.add_middleware(
 async def health() -> dict[str, object]:
     return {
         "status": "ok",
+        "version": BACKEND_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
         "ocr_provider": settings.ocr_provider,
         "translator_provider": settings.translator_provider,
         "raster_rendering_enabled": settings.raster_rendering_enabled,
@@ -104,11 +106,19 @@ async def create_job(
         raise HTTPException(status_code=413, detail="Image exceeds the configured size limit.")
 
     job = store.create()
-    task = asyncio.create_task(
-        _run_job(job.id, image_bytes, source_url, download_ms)
+    _schedule_log(
+        {
+            "event": "stage_transition",
+            "job_id": job.id,
+            "revision": job.revision,
+            "stage": job.stage.value,
+            "progress": job.progress,
+            "cache_status": "unknown",
+        }
     )
-    active_tasks.add(task)
-    task.add_done_callback(active_tasks.discard)
+    _track_task(
+        asyncio.create_task(_run_job(job.id, image_bytes, source_url, download_ms))
+    )
     return JobAccepted(
         id=job.id,
         status_url=f"/v1/jobs/{job.id}",
@@ -179,67 +189,46 @@ async def _run_job(
     download_ms: float | None,
 ) -> None:
     async def progress(stage: JobStage, message: str, value: float, payload: dict | None) -> None:
-        store.add_event(job_id, stage, message, value, payload)
-        if stage == JobStage.RECOGNIZING and payload is not None:
-            diagnostics_logger.info(
-                "PIXIV_AT_OCR %s",
-                json.dumps(
-                    {"job_id": job_id, **payload},
-                    ensure_ascii=False,
-                ),
-            )
+        event = store.add_event(job_id, stage, message, value, payload)
+        if event.stage != stage:
+            return
+        record: dict[str, object] = {
+            "event": "stage_transition",
+            "job_id": job_id,
+            "revision": event.sequence,
+            "stage": event.stage.value,
+            "message": event.message,
+            "progress": event.progress,
+            "cache_status": (
+                "hit" if payload and payload.get("cache_hit") else "miss"
+            ),
+        }
+        if stage == JobStage.RECOGNIZING and payload:
+            record["ocr_diagnostics"] = payload
+        _schedule_log(record)
 
     try:
-        outcome = await runner.process(
-            image_bytes,
-            source_url,
-            progress,
-            image_download_ms=download_ms,
+        processing_task = asyncio.create_task(
+            runner.process(
+                image_bytes,
+                source_url,
+                progress,
+                image_download_ms=download_ms,
+            )
+        )
+        _track_task(processing_task)
+        outcome = await asyncio.wait_for(
+            asyncio.shield(processing_task),
+            timeout=settings.job_timeout_seconds,
         )
         result = outcome.result
         job = store.get(job_id)
         if job is None:
             return
-        job.result = result
-        job.rendered_image = outcome.rendered_image_bytes
-        diagnostics_logger.info(
-            "PIXIV_AT_DIAGNOSTICS %s",
-            json.dumps(
-                {
-                    "job_id": job_id,
-                    "source_url": result.source_url,
-                    "content_hash": outcome.content_hash,
-                    "cache_hit": outcome.cache_hit,
-                    "timings_ms": result.diagnostics.model_dump(exclude_none=True),
-                    "regions": [
-                        {
-                            "id": region.id,
-                            "source_bbox": region.source_bbox.model_dump(),
-                            "overlay_bbox": region.overlay_bbox.model_dump(),
-                            "source_text": region.source_text,
-                            "source_segments": region.source_segments,
-                            "translated_text": region.translated_text,
-                            "confidence": round(region.confidence, 4),
-                            "orientation": region.orientation,
-                            "recognition_provider": region.recognition_provider,
-                            "bubble_bbox": (
-                                region.bubble_bbox.model_dump()
-                                if region.bubble_bbox is not None
-                                else None
-                            ),
-                            "cleanup_mode": region.cleanup_mode,
-                            "text_mask_pixels": region.text_mask_pixels,
-                            "typeset_font_size": region.typeset_font_size,
-                        }
-                        for region in result.regions
-                    ],
-                },
-                ensure_ascii=False,
-            ),
-        )
-        store.add_event(
+        terminal_event = store.complete(
             job_id,
-            JobStage.COMPLETED,
+            result,
+            outcome.rendered_image_bytes,
             (
                 "Cached rendered translation is ready"
                 if outcome.cache_hit and result.rendered_image_available
@@ -249,12 +238,135 @@ async def _run_job(
                 if outcome.cache_hit
                 else "Translation overlay is ready"
             ),
-            1.0,
-            {"result": result.model_dump(mode="json")},
+        )
+        # The terminal snapshot is authoritative before any diagnostic formatting or I/O.
+        _schedule_log(
+            {
+                "event": "terminal",
+                "job_id": job_id,
+                "revision": terminal_event.sequence,
+                "stage": terminal_event.stage.value,
+                "cache_status": "hit" if outcome.cache_hit else "miss",
+                "outcome": "completed",
+                "rendered_image_available": result.rendered_image_available,
+            }
+        )
+        _track_task(asyncio.create_task(asyncio.to_thread(_write_diagnostics, job_id, outcome)))
+    except TimeoutError:
+        message = (
+            "Translation timed out after "
+            f"{settings.job_timeout_seconds:g} seconds. Try this image again."
+        )
+        if store.get(job_id) is None:
+            return
+        event = store.fail(job_id, message)
+        _schedule_log(
+            {
+                "event": "terminal",
+                "job_id": job_id,
+                "revision": event.sequence,
+                "stage": event.stage.value,
+                "outcome": "watchdog_timeout",
+                "exception": message,
+            },
+            logging.ERROR,
         )
     except Exception as exc:
-        job = store.get(job_id)
-        if job is None:
+        if store.get(job_id) is None:
             return
-        job.error = str(exc)
-        store.add_event(job_id, JobStage.FAILED, str(exc), 1.0)
+        message = str(exc) or exc.__class__.__name__
+        event = store.fail(job_id, message)
+        _schedule_log(
+            {
+                "event": "terminal",
+                "job_id": job_id,
+                "revision": event.sequence,
+                "stage": event.stage.value,
+                "outcome": "failed",
+                "exception": message,
+                "exception_type": exc.__class__.__name__,
+            },
+            logging.ERROR,
+        )
+
+
+def _track_task(task: asyncio.Task) -> None:
+    active_tasks.add(task)
+
+    def finished(done: asyncio.Task) -> None:
+        active_tasks.discard(done)
+        if done.cancelled():
+            return
+        try:
+            done.exception()
+        except Exception:
+            # Logging and post-completion diagnostics are deliberately non-fatal.
+            pass
+
+    task.add_done_callback(finished)
+
+
+def _schedule_log(record: dict[str, object], level: int = logging.INFO) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _track_task(loop.create_task(asyncio.to_thread(_write_log, level, record)))
+
+
+def _write_log(level: int, record: dict[str, object]) -> None:
+    diagnostics_logger.log(
+        level,
+        "PIXIV_AT_JOB %s",
+        json.dumps(
+            _without_binary(record),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+    )
+
+
+def _without_binary(value: object) -> object:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "<binary omitted>"
+    if isinstance(value, dict):
+        return {str(key): _without_binary(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_without_binary(item) for item in value]
+    return value
+
+
+def _write_diagnostics(job_id: str, outcome: RunOutcome) -> None:
+    result = outcome.result
+    _write_log(
+        logging.INFO,
+        {
+            "event": "diagnostics",
+            "job_id": job_id,
+            "content_hash": outcome.content_hash,
+            "cache_status": "hit" if outcome.cache_hit else "miss",
+            "timings_ms": result.diagnostics.model_dump(exclude_none=True),
+            "regions": [
+                {
+                    "id": region.id,
+                    "source_bbox": region.source_bbox.model_dump(),
+                    "overlay_bbox": region.overlay_bbox.model_dump(),
+                    "source_text": region.source_text,
+                    "source_segments": region.source_segments,
+                    "translated_text": region.translated_text,
+                    "confidence": round(region.confidence, 4),
+                    "orientation": region.orientation,
+                    "recognition_provider": region.recognition_provider,
+                    "bubble_bbox": (
+                        region.bubble_bbox.model_dump()
+                        if region.bubble_bbox is not None
+                        else None
+                    ),
+                    "cleanup_mode": region.cleanup_mode,
+                    "text_mask_pixels": region.text_mask_pixels,
+                    "typeset_font_size": region.typeset_font_size,
+                }
+                for region in result.regions
+            ],
+        },
+    )
