@@ -85,15 +85,49 @@ class _TextStyle:
 
 
 @dataclass
+class _CoverPatch:
+    box: _PixelBox
+    replacement: Image.Image
+    alpha: Image.Image
+    inpaint_mask: Any
+    mode: str
+    confidence: float
+    covered_pixels: int
+
+
+@dataclass
 class _RegionPlan:
     region: TextRegion
     source_box: _PixelBox
+    source_segment_boxes: list[_PixelBox]
     typeset_box: _PixelBox
     bubble: _Bubble
-    mask: Any
-    mask_pixels: int
+    patches: list[_CoverPatch]
     style: _TextStyle
-    inpainted: bool = False
+    font_cap: int | None = None
+
+    @property
+    def mask_pixels(self) -> int:
+        return sum(patch.covered_pixels for patch in self.patches)
+
+    @property
+    def cover_confidence(self) -> float:
+        if not self.patches:
+            return 0.0
+        return sum(patch.confidence for patch in self.patches) / len(self.patches)
+
+    @property
+    def cleanup_mode(self) -> str:
+        modes = {patch.mode for patch in self.patches}
+        for mode in (
+            "fallback_cover",
+            "inpainted_cover",
+            "gradient_cover",
+            "solid_cover",
+        ):
+            if mode in modes:
+                return mode
+        return "fallback_cover"
 
 
 class _TeleaInpaintWorker:
@@ -168,7 +202,13 @@ class RasterRenderer:
         bubble_detection_ms = 0.0
         text_mask_ms = 0.0
         for region in regions:
-            source_box = self._pixel_box(region.source_bbox, width, height)
+            raw_segment_boxes = [
+                self._pixel_box(box, width, height)
+                for box in (region.source_segment_bboxes or [region.source_bbox])
+            ]
+            source_box = raw_segment_boxes[0]
+            for segment_box in raw_segment_boxes[1:]:
+                source_box = source_box.union(segment_box)
             overlay_box = self._pixel_box(region.overlay_bbox, width, height)
 
             started = perf_counter()
@@ -183,24 +223,16 @@ class RasterRenderer:
             bubble_detection_ms += (perf_counter() - started) * 1000
 
             started = perf_counter()
-            mask = (
-                self._create_text_mask(
-                    pixel_image,
-                    gray_image,
-                    source_box,
-                    bubble,
-                    width,
-                    height,
-                )
-                if bubble.detected
-                else self._create_outlined_text_mask(pixel_image, source_box)
+            segment_boxes = self._merge_pixel_boxes(
+                [
+                    self._expand_segment_box(box, width, height)
+                    for box in raw_segment_boxes
+                ]
             )
-            mask_pixels = int(np.count_nonzero(mask)) if mask is not None else 0
-            if not bubble.detected and not self._mask_is_safe(
-                mask_pixels, source_box, width, height
-            ):
-                mask = None
-                mask_pixels = 0
+            patches = [
+                self._build_cover_patch(pixel_image, box, bubble, width, height)
+                for box in segment_boxes
+            ]
             text_mask_ms += (perf_counter() - started) * 1000
             typeset_box = (
                 bubble.box
@@ -216,11 +248,16 @@ class RasterRenderer:
                 _RegionPlan(
                     region=region,
                     source_box=source_box,
+                    source_segment_boxes=raw_segment_boxes,
                     typeset_box=typeset_box,
                     bubble=bubble,
-                    mask=mask,
-                    mask_pixels=mask_pixels,
-                    style=self._detect_text_style(pixel_image, source_box, bubble.detected),
+                    patches=patches,
+                    style=self._cover_text_style(patches, bubble),
+                    font_cap=(
+                        None
+                        if bubble.detected
+                        else self._free_text_font_cap(raw_segment_boxes, width)
+                    ),
                 )
             )
 
@@ -236,6 +273,7 @@ class RasterRenderer:
                 plan.typeset_box,
                 plan.region.translated_text,
                 plan.style,
+                plan.font_cap,
             )
             updated_regions.append(
                 plan.region.model_copy(
@@ -243,16 +281,10 @@ class RasterRenderer:
                         "bubble_bbox": self._normalized_box(
                             plan.typeset_box, width, height
                         ),
-                        "cleanup_mode": (
-                            "masked"
-                            if plan.bubble.detected and plan.mask_pixels > 0
-                            else "inpainted_outline"
-                            if plan.inpainted
-                            else "outlined_overlay"
-                            if not plan.bubble.detected
-                            else "none"
-                        ),
-                        "text_mask_pixels": plan.mask_pixels,
+                        "cleanup_mode": plan.cleanup_mode,
+                        "cover_confidence": plan.cover_confidence,
+                        "covered_pixels": plan.mask_pixels,
+                        "covered_segment_count": len(plan.source_segment_boxes),
                         "typeset_font_size": font_size,
                     }
                 )
@@ -576,6 +608,249 @@ class RasterRenderer:
         )
         return _Bubble(box=box, detected=True, background=background, luminance=luminance)
 
+    @staticmethod
+    def _expand_segment_box(
+        box: _PixelBox,
+        image_width: int,
+        image_height: int,
+    ) -> _PixelBox:
+        # Keep at least the full 4-8 px feather outside the OCR glyph box so
+        # every pixel inside the source segment remains fully opaque.
+        padding = max(8, min(12, round(min(image_width, image_height) * 0.01)))
+        return _PixelBox(
+            max(0, box.left - padding),
+            max(0, box.top - padding),
+            min(image_width, box.right + padding),
+            min(image_height, box.bottom + padding),
+        )
+
+    @classmethod
+    def _merge_pixel_boxes(cls, boxes: list[_PixelBox]) -> list[_PixelBox]:
+        """Merge only expanded segment patches that actually overlap."""
+        merged: list[_PixelBox] = []
+        for candidate in boxes:
+            index = next(
+                (
+                    position
+                    for position, existing in enumerate(merged)
+                    if cls._intersection(existing, candidate) is not None
+                ),
+                None,
+            )
+            if index is None:
+                merged.append(candidate)
+            else:
+                merged[index] = merged[index].union(candidate)
+        # A union can bridge a third box, so settle transitive overlaps.
+        changed = True
+        while changed:
+            changed = False
+            for first_index in range(len(merged)):
+                second_index = next(
+                    (
+                        index
+                        for index in range(first_index + 1, len(merged))
+                        if cls._intersection(merged[first_index], merged[index])
+                        is not None
+                    ),
+                    None,
+                )
+                if second_index is not None:
+                    merged[first_index] = merged[first_index].union(
+                        merged.pop(second_index)
+                    )
+                    changed = True
+                    break
+        return merged
+
+    def _build_cover_patch(
+        self,
+        pixel_image: Any,
+        box: _PixelBox,
+        bubble: _Bubble,
+        image_width: int,
+        image_height: int,
+    ) -> _CoverPatch:
+        replacement, sampled_mode, confidence = self._fit_local_background(
+            pixel_image,
+            box,
+            bubble.background if bubble.detected else None,
+            image_width,
+            image_height,
+        )
+        alpha = self._feathered_cover_alpha(box)
+        alpha_pixels = int(
+            np.count_nonzero(np.asarray(alpha) >= 128)
+        ) if np is not None else box.area
+        if bubble.detected:
+            return _CoverPatch(
+                box=box,
+                replacement=replacement,
+                alpha=alpha,
+                inpaint_mask=None,
+                mode="solid_cover",
+                confidence=max(0.9, confidence),
+                covered_pixels=alpha_pixels,
+            )
+
+        mask = self._create_outlined_text_mask(pixel_image, box)
+        mask_pixels = int(np.count_nonzero(mask)) if mask is not None else 0
+        if self._mask_is_safe(mask_pixels, box, image_width, image_height):
+            return _CoverPatch(
+                box=box,
+                replacement=replacement,
+                alpha=alpha,
+                inpaint_mask=mask,
+                mode="inpainted_cover",
+                confidence=min(0.92, max(0.62, confidence)),
+                covered_pixels=mask_pixels,
+            )
+        return _CoverPatch(
+            box=box,
+            replacement=replacement,
+            alpha=alpha,
+            inpaint_mask=None,
+            mode=sampled_mode,
+            confidence=confidence,
+            covered_pixels=alpha_pixels,
+        )
+
+    def _fit_local_background(
+        self,
+        pixel_image: Any,
+        box: _PixelBox,
+        solid_color: tuple[int, int, int] | None,
+        image_width: int,
+        image_height: int,
+    ) -> tuple[Image.Image, str, float]:
+        if solid_color is not None:
+            return (
+                Image.new("RGB", (box.width, box.height), solid_color),
+                "solid_cover",
+                0.98,
+            )
+        if np is None or pixel_image is None:
+            return (
+                Image.new("RGB", (box.width, box.height), (245, 245, 245)),
+                "fallback_cover",
+                0.1,
+            )
+
+        ring_width = max(8, min(24, round(min(box.width, box.height) * 0.22)))
+        outer = _PixelBox(
+            max(0, box.left - ring_width),
+            max(0, box.top - ring_width),
+            min(image_width, box.right + ring_width),
+            min(image_height, box.bottom + ring_width),
+        )
+        outer_pixels = pixel_image[outer.top : outer.bottom, outer.left : outer.right]
+        ring = np.ones(outer_pixels.shape[:2], dtype=bool)
+        ring[
+            box.top - outer.top : box.bottom - outer.top,
+            box.left - outer.left : box.right - outer.left,
+        ] = False
+        sample_y, sample_x = np.nonzero(ring)
+        samples = outer_pixels[ring].astype("float32")
+        if samples.shape[0] < 12:
+            color = self._sample_background(pixel_image, box)
+            return Image.new("RGB", (box.width, box.height), color), "fallback_cover", 0.15
+        if samples.shape[0] > 12000:
+            stride = max(1, samples.shape[0] // 12000)
+            samples = samples[::stride]
+            sample_x = sample_x[::stride]
+            sample_y = sample_y[::stride]
+
+        median = np.median(samples, axis=0)
+        channel_spread = float(np.mean(np.std(samples, axis=0)))
+        if channel_spread <= 5:
+            color = tuple(int(value) for value in np.clip(median, 0, 255))
+            confidence = min(0.96, 0.78 + (5 - channel_spread) / 30)
+            return Image.new("RGB", (box.width, box.height), color), "solid_cover", confidence
+
+        design = np.column_stack(
+            (
+                sample_x.astype("float32") + outer.left,
+                sample_y.astype("float32") + outer.top,
+                np.ones(samples.shape[0], dtype="float32"),
+            )
+        )
+        coefficients, *_ = np.linalg.lstsq(design, samples, rcond=None)
+        predicted_samples = design @ coefficients
+        sample_errors = np.sqrt(
+            np.mean((samples - predicted_samples) ** 2, axis=1)
+        )
+        # Reject glyph/outline pixels that leak into the nominally clean ring,
+        # then refit the background plane using its locally consistent colors.
+        cutoff = max(10.0, float(np.percentile(sample_errors, 78)))
+        inliers = sample_errors <= cutoff
+        if np.count_nonzero(inliers) >= 12:
+            coefficients, *_ = np.linalg.lstsq(
+                design[inliers], samples[inliers], rcond=None
+            )
+            predicted_samples = design[inliers] @ coefficients
+            residual = float(
+                np.sqrt(np.mean((samples[inliers] - predicted_samples) ** 2))
+            )
+        else:
+            residual = float(np.sqrt(np.mean(sample_errors**2)))
+        target_y, target_x = np.mgrid[box.top : box.bottom, box.left : box.right]
+        target_design = np.column_stack(
+            (
+                target_x.reshape(-1),
+                target_y.reshape(-1),
+                np.ones(box.area),
+            )
+        )
+        fitted = np.clip(target_design @ coefficients, 0, 255).astype("uint8")
+        fitted = fitted.reshape((box.height, box.width, 3))
+        if residual <= 36:
+            mode = "gradient_cover"
+            confidence = max(0.4, min(0.9, 1.0 - residual / 65))
+        else:
+            # Even a weak plane fully hides the source glyphs and preserves
+            # the local hue. Mark it as fallback so difficult art is visible
+            # in diagnostics rather than leaving Japanese on the page.
+            mode = "fallback_cover"
+            confidence = max(0.12, min(0.39, 0.55 - residual / 160))
+        return Image.fromarray(fitted, mode="RGB"), mode, confidence
+
+    @staticmethod
+    def _feathered_cover_alpha(box: _PixelBox) -> Image.Image:
+        feather = max(4, min(8, round(min(box.width, box.height) * 0.10)))
+        if np is None:
+            return Image.new("L", (box.width, box.height), 255)
+        y, x = np.mgrid[0 : box.height, 0 : box.width]
+        distance = np.minimum.reduce(
+            (x, y, box.width - 1 - x, box.height - 1 - y)
+        ).astype("float32")
+        alpha = np.clip((distance + 1) / feather, 0, 1) * 255
+        return Image.fromarray(alpha.astype("uint8"), mode="L")
+
+    @classmethod
+    def _cover_text_style(
+        cls,
+        patches: list[_CoverPatch],
+        bubble: _Bubble,
+    ) -> _TextStyle:
+        if patches and np is not None:
+            samples = np.concatenate(
+                [np.asarray(patch.replacement).reshape(-1, 3) for patch in patches],
+                axis=0,
+            )
+            color = tuple(int(value) for value in np.median(samples, axis=0))
+            variation = float(np.mean(np.std(samples, axis=0)))
+        else:
+            color = bubble.background
+            variation = 0.0
+        if cls._luminance(color) >= 145:
+            return _TextStyle((20, 20, 24), (255, 255, 255), variation >= 24)
+        return _TextStyle((255, 255, 255), (20, 20, 24), True)
+
+    @staticmethod
+    def _free_text_font_cap(segment_boxes: list[_PixelBox], image_width: int) -> int:
+        glyph_scale = sorted(box.width for box in segment_boxes)[len(segment_boxes) // 2]
+        return max(7, min(round(image_width * 0.055), round(glyph_scale * 1.15)))
+
     def _create_text_mask(
         self,
         pixel_image: Any,
@@ -655,6 +930,13 @@ class RasterRenderer:
         minimum = crop.min(axis=2)
         chroma = maximum - minimum
         core = (maximum >= 205) & (chroma <= 72)
+        ink = (maximum <= 155) | ((chroma >= 58) & (maximum <= 235))
+        near_ink = np.asarray(
+            Image.fromarray(ink.astype("uint8") * 255, mode="L").filter(
+                ImageFilter.MaxFilter(7)
+            )
+        ) > 0
+        core &= near_ink
         radius = max(
             3,
             min(9, round(min(source_box.width, source_box.height) * 0.055) * 2 + 1),
@@ -666,7 +948,7 @@ class RasterRenderer:
                 ImageFilter.MaxFilter(radius)
             )
         ) > 0
-        outline = dilated_core & ~core & ((maximum <= 150) | (chroma >= 65))
+        outline = dilated_core & ~core & ink
         binary = (core | outline).astype("uint8") * 255
         binary = np.asarray(
             Image.fromarray(binary, mode="L")
@@ -713,7 +995,17 @@ class RasterRenderer:
             height = max(1, min(height, int(max_area / max(1, width))))
 
         source_center_x = (source_box.left + source_box.right) / 2
-        if source_center_x <= image_width / 2:
+        if source_center_x <= image_width * 0.40:
+            central_boundary = max(1, round(image_width * 0.40))
+            width = min(width, central_boundary)
+            left = max(0, min(source_box.left, overlay_box.left))
+            left = min(left, max(0, central_boundary - width))
+        elif source_center_x >= image_width * 0.60:
+            central_boundary = min(image_width - 1, round(image_width * 0.60))
+            width = min(width, image_width - central_boundary)
+            left = min(image_width - width, max(source_box.right, overlay_box.right) - width)
+            left = max(central_boundary, left)
+        elif source_center_x <= image_width / 2:
             left = max(0, min(source_box.left, overlay_box.left))
         else:
             left = min(image_width - width, max(source_box.right, overlay_box.right) - width)
@@ -784,19 +1076,21 @@ class RasterRenderer:
         plans: list[_RegionPlan],
     ) -> Image.Image:
         canvas = original.copy()
+        inpaint_succeeded = False
         if np is not None and pixel_image is not None:
             full_mask = np.zeros(pixel_image.shape[:2], dtype="uint8")
-            outlined_plans: list[_RegionPlan] = []
+            inpaint_patches: list[_CoverPatch] = []
             for plan in plans:
-                if plan.bubble.detected or plan.mask_pixels <= 0 or plan.mask is None:
-                    continue
-                local = full_mask[
-                    plan.source_box.top : plan.source_box.bottom,
-                    plan.source_box.left : plan.source_box.right,
-                ]
-                np.maximum(local, plan.mask, out=local)
-                outlined_plans.append(plan)
-            if outlined_plans and np.count_nonzero(full_mask):
+                for patch in plan.patches:
+                    if patch.inpaint_mask is None:
+                        continue
+                    local = full_mask[
+                        patch.box.top : patch.box.bottom,
+                        patch.box.left : patch.box.right,
+                    ]
+                    np.maximum(local, patch.inpaint_mask, out=local)
+                    inpaint_patches.append(patch)
+            if inpaint_patches and np.count_nonzero(full_mask):
                 try:
                     cleaned = self._inpaint_worker.inpaint(
                         pixel_image,
@@ -807,25 +1101,23 @@ class RasterRenderer:
                         raise RuntimeError("Inpaint worker returned the wrong image shape.")
                     cleaned[full_mask == 0] = pixel_image[full_mask == 0]
                     canvas = Image.fromarray(cleaned.astype("uint8"), mode="RGB")
-                    for plan in outlined_plans:
-                        plan.inpainted = True
+                    inpaint_succeeded = True
                 except Exception:
-                    # The source artwork is the safe fallback. Typesetting still
-                    # proceeds as an outlined, non-opaque overlay.
+                    # A matched opaque patch is the deterministic fallback; the
+                    # Japanese is never left visible beneath the translation.
                     canvas = original.copy()
+                    for patch in inpaint_patches:
+                        patch.mode = "fallback_cover"
+                        patch.confidence = min(patch.confidence, 0.35)
 
         for plan in plans:
-            if plan.bubble.detected and plan.mask_pixels > 0 and plan.mask is not None:
-                mask = Image.fromarray(plan.mask, mode="L")
-                replacement = Image.new(
-                    "RGB",
-                    (plan.source_box.width, plan.source_box.height),
-                    plan.bubble.background,
-                )
+            for patch in plan.patches:
+                if patch.inpaint_mask is not None and inpaint_succeeded:
+                    continue
                 canvas.paste(
-                    replacement,
-                    (plan.source_box.left, plan.source_box.top),
-                    mask,
+                    patch.replacement,
+                    (patch.box.left, patch.box.top),
+                    patch.alpha,
                 )
         return canvas
 
@@ -835,6 +1127,7 @@ class RasterRenderer:
         box: _PixelBox,
         text: str,
         style: _TextStyle,
+        font_cap: int | None = None,
     ) -> int:
         paragraph = " ".join(str(text).split())
         if not paragraph:
@@ -848,7 +1141,7 @@ class RasterRenderer:
             max(box.top + padding + 1, box.bottom - padding),
         )
         font_size, font, lines, spacing = self._fit_text(
-            draw, paragraph, inner.width, inner.height
+            draw, paragraph, inner.width, inner.height, font_cap
         )
         line_height = self._line_height(font)
         block_height = line_height * len(lines) + spacing * max(0, len(lines) - 1)
@@ -875,11 +1168,13 @@ class RasterRenderer:
         text: str,
         max_width: int,
         max_height: int,
+        font_cap: int | None = None,
     ) -> tuple[int, ImageFont.ImageFont, list[str], int]:
         upper = max(
             self.min_font_size,
             min(
                 self.max_font_size,
+                font_cap or self.max_font_size,
                 max(self.min_font_size, round(max_height * 0.4)),
                 max(self.min_font_size, round(max_width * 0.48)),
             ),
