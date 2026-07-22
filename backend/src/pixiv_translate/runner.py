@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import dataclass
 from time import perf_counter
 
 from .cache import ResultCache
 from .models import JobStage, TranslationResult
 from .pipeline import ProgressCallback, TranslationPipeline
+from .translators import TranslationMode
 
 
 @dataclass(frozen=True)
@@ -35,12 +37,19 @@ class TranslationRunner:
         source_url: str | None,
         on_progress: ProgressCallback,
         image_download_ms: float | None = None,
+        translation_mode: TranslationMode = "fast",
     ) -> RunOutcome:
         content_hash = self.result_cache.hash_content(image_bytes)
         async with self._processing_gate:
+            cache_identity = getattr(self.pipeline, "cache_identity", None)
+            variant = (
+                await cache_identity(translation_mode)
+                if cache_identity is not None
+                else f"{translation_mode}:{self.pipeline.__class__.__name__}"
+            )
             cache_started = perf_counter()
             cached = await asyncio.to_thread(
-                self.result_cache.get, content_hash, source_url
+                self.result_cache.get, content_hash, source_url, variant
             )
             cache_lookup_ms = (perf_counter() - cache_started) * 1000
             if cached is not None:
@@ -82,17 +91,22 @@ class TranslationRunner:
                     rendered_image,
                 )
 
+            process_parameters = inspect.signature(self.pipeline.process).parameters
+            process_options = {"image_download_ms": image_download_ms}
+            if "translation_mode" in process_parameters:
+                process_options["translation_mode"] = translation_mode
             result = await self.pipeline.process(
                 image_bytes,
                 source_url,
                 on_progress,
-                image_download_ms=image_download_ms,
+                **process_options,
             )
             await asyncio.to_thread(
                 self.result_cache.put,
                 content_hash,
                 source_url,
                 result,
+                variant,
             )
             return RunOutcome(
                 result,
