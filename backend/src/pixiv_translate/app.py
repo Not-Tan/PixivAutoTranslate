@@ -18,6 +18,7 @@ from .jobs import JobStore
 from .models import JobAccepted, JobSnapshot, JobStage
 from .protocol import BACKEND_VERSION, CACHE_PIPELINE_REVISION, PROTOCOL_VERSION
 from .runner import RunOutcome, TranslationRunner
+from .translators import TranslationMode
 
 
 settings = Settings.from_env()
@@ -46,7 +47,8 @@ cache_namespace = json.dumps(
         "inpaint_radius": settings.inpaint_radius,
         "translator_provider": settings.translator_provider,
         "target_language": settings.target_language,
-        "ollama_model": settings.ollama_model,
+        "ollama_fast_model": settings.ollama_fast_model,
+        "ollama_quality_model": settings.ollama_quality_model,
     },
     sort_keys=True,
 )
@@ -64,7 +66,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Pixiv AutoTranslate Backend",
     version=BACKEND_VERSION,
-    description="Local staged translation pipeline skeleton.",
+    description="Local OCR, translation, cleanup, and typesetting pipeline.",
     lifespan=lifespan,
 )
 app.add_middleware(
@@ -87,6 +89,11 @@ async def health() -> dict[str, object]:
         "raster_rendering_enabled": settings.raster_rendering_enabled,
         "prewarm": prewarm_status,
         "processing_limit": 1,
+        "translation_modes": {
+            "default": "fast",
+            "fast_model": settings.ollama_fast_model,
+            "quality_model": settings.ollama_quality_model,
+        },
     }
 
 
@@ -95,6 +102,7 @@ async def create_job(
     request: Request,
     source_url: str | None = Query(default=None, max_length=4096),
     download_ms: float | None = Query(default=None, ge=0, le=600_000),
+    translation_mode: TranslationMode = Query(default="fast"),
 ) -> JobAccepted:
     content_type = request.headers.get("content-type", "")
     if not (content_type.startswith("image/") or content_type == "application/octet-stream"):
@@ -118,7 +126,9 @@ async def create_job(
         }
     )
     _track_task(
-        asyncio.create_task(_run_job(job.id, image_bytes, source_url, download_ms))
+        asyncio.create_task(
+            _run_job(job.id, image_bytes, source_url, download_ms, translation_mode)
+        )
     )
     return JobAccepted(
         id=job.id,
@@ -188,6 +198,7 @@ async def _run_job(
     image_bytes: bytes,
     source_url: str | None,
     download_ms: float | None,
+    translation_mode: TranslationMode = "fast",
 ) -> None:
     async def progress(stage: JobStage, message: str, value: float, payload: dict | None) -> None:
         event = store.add_event(job_id, stage, message, value, payload)
@@ -215,6 +226,7 @@ async def _run_job(
                 source_url,
                 progress,
                 image_download_ms=download_ms,
+                translation_mode=translation_mode,
             )
         )
         _track_task(processing_task)
@@ -347,6 +359,8 @@ def _write_diagnostics(job_id: str, outcome: RunOutcome) -> None:
             "content_hash": outcome.content_hash,
             "cache_status": "hit" if outcome.cache_hit else "miss",
             "timings_ms": result.diagnostics.model_dump(exclude_none=True),
+            "translation_mode": result.translation_mode,
+            "translation_model": result.translation_model,
             "regions": [
                 {
                     "id": region.id,
