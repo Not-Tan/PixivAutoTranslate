@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from io import BytesIO
+from time import perf_counter
 from typing import Awaitable, Callable
 
 from PIL import Image, UnidentifiedImageError
 
-from .models import JobStage, TextRegion, TranslationResult
+from .models import JobStage, PerformanceDiagnostics, TextRegion, TranslationResult
 from .ocr import MockTextExtractor, RecognizedRegion, TextExtractor
 from .translators import MockTranslator, Translator
 
@@ -27,27 +28,49 @@ class TranslationPipeline:
         image_bytes: bytes,
         source_url: str | None,
         on_progress: ProgressCallback,
+        image_download_ms: float | None = None,
     ) -> TranslationResult:
+        pipeline_started = perf_counter()
+        decode_started = perf_counter()
         try:
             image = Image.open(BytesIO(image_bytes)).convert("RGB")
         except (UnidentifiedImageError, OSError) as exc:
             raise ValueError("The submitted body is not a supported image.") from exc
+        image_decode_ms = (perf_counter() - decode_started) * 1000
 
         await on_progress(JobStage.DETECTING, "Detecting manga text regions", 0.15, None)
-        regions = await self.extractor.extract(image)
+        extraction = await self.extractor.extract(image)
+        regions = extraction.regions
         ordered = self._japanese_reading_order(regions)
 
         await on_progress(
             JobStage.RECOGNIZING,
             f"Recognized {len(ordered)} text region(s)",
             0.45,
-            {"region_count": len(ordered)},
+            {
+                "region_count": len(ordered),
+                "ocr_timings_ms": {
+                    "model_load": extraction.timings.model_load_ms,
+                    "detection": extraction.timings.detection_ms,
+                    "recognition": extraction.timings.recognition_ms,
+                    "other": extraction.timings.other_ms,
+                    "total": extraction.timings.total_ms,
+                },
+                "recognized_text": [
+                    {
+                        "text": region.source_text,
+                        "confidence": region.confidence,
+                        "orientation": region.orientation,
+                    }
+                    for region in ordered
+                ],
+            },
         )
         source_text = [region.source_text for region in ordered]
 
         await on_progress(JobStage.TRANSLATING, "Translating with page context", 0.65, None)
-        translated_text = await self.translator.translate(source_text)
-        if len(translated_text) != len(ordered):
+        translation = await self.translator.translate(source_text)
+        if len(translation.texts) != len(ordered):
             raise ValueError("Translator returned a different number of regions.")
 
         await on_progress(
@@ -67,14 +90,30 @@ class TranslationPipeline:
                 orientation=region.orientation,
             )
             for index, (region, translated) in enumerate(
-                zip(ordered, translated_text, strict=True)
+                zip(ordered, translation.texts, strict=True)
             )
         ]
+        diagnostics = PerformanceDiagnostics(
+            image_download_ms=image_download_ms,
+            image_decode_ms=image_decode_ms,
+            ocr_model_load_ms=extraction.timings.model_load_ms,
+            ocr_detection_ms=extraction.timings.detection_ms,
+            ocr_recognition_ms=extraction.timings.recognition_ms,
+            ocr_other_ms=extraction.timings.other_ms,
+            ocr_total_ms=extraction.timings.total_ms,
+            translation_total_ms=translation.timings.total_ms,
+            ollama_total_ms=translation.timings.ollama_total_ms,
+            ollama_model_load_ms=translation.timings.model_load_ms,
+            ollama_prompt_eval_ms=translation.timings.prompt_eval_ms,
+            ollama_eval_ms=translation.timings.eval_ms,
+            backend_pipeline_ms=(perf_counter() - pipeline_started) * 1000,
+        )
         return TranslationResult(
             image_width=image.width,
             image_height=image.height,
             source_url=source_url,
             regions=result_regions,
+            diagnostics=diagnostics,
         )
 
     @staticmethod
