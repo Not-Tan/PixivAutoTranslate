@@ -45,7 +45,14 @@ class TextRegion(BaseModel):
     orientation: Literal["vertical", "horizontal", "unknown"] = "unknown"
     recognition_provider: Literal["mock", "paddleocr", "mangaocr"] = "paddleocr"
     bubble_bbox: BoundingBox | None = None
-    cleanup_mode: Literal["none", "inpaint", "masked", "covered"] = "none"
+    cleanup_mode: Literal[
+        "none",
+        "inpaint",
+        "masked",
+        "covered",
+        "inpainted_outline",
+        "outlined_overlay",
+    ] = "none"
     text_mask_pixels: int | None = Field(default=None, ge=0)
     typeset_font_size: int | None = Field(default=None, gt=0)
 
@@ -79,6 +86,12 @@ class PerformanceDiagnostics(BaseModel):
     ollama_model_load_ms: float | None = Field(default=None, ge=0)
     ollama_prompt_eval_ms: float | None = Field(default=None, ge=0)
     ollama_eval_ms: float | None = Field(default=None, ge=0)
+    translation_mode: Literal["fast", "quality"] = "fast"
+    translation_model: str | None = None
+    translation_model_digest: str | None = None
+    translation_prompt_tokens: int | None = Field(default=None, ge=0)
+    translation_output_tokens: int | None = Field(default=None, ge=0)
+    translation_tokens_per_second: float | None = Field(default=None, ge=0)
     bubble_detection_ms: float | None = Field(default=None, ge=0)
     text_mask_ms: float | None = Field(default=None, ge=0)
     cleanup_ms: float | None = Field(default=None, ge=0)
@@ -93,6 +106,8 @@ class TranslationResult(BaseModel):
     image_width: int = Field(gt=0)
     image_height: int = Field(gt=0)
     source_url: str | None = None
+    translation_mode: Literal["fast", "quality"] = "fast"
+    translation_model: str = "mock"
     regions: list[TextRegion]
     rendered_image_available: bool = False
     diagnostics: PerformanceDiagnostics = Field(default_factory=PerformanceDiagnostics)
