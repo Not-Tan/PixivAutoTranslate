@@ -16,9 +16,10 @@ through a local Ollama server.
 
 The extension observes dynamically inserted Pixiv images, asks its service worker
 to retrieve the image, submits the bytes to the local API, and renders normalized
-translation regions as non-destructive DOM overlays. The API runs a configurable
-staged pipeline matching the report: detection, reading-order analysis, OCR, contextual
-translation, an inpainting hook, and client-render preparation.
+translation regions as either a cleaned/typeset raster or non-destructive DOM
+overlays. The API runs a configurable staged pipeline matching the report:
+detection, reading-order analysis, OCR, contextual translation, text masking,
+inpainting, and typesetting.
 
 Overlay text is fitted to each display box at runtime. The renderer keeps words
 intact, selects the largest readable font that fits, and recalculates the layout
@@ -89,10 +90,67 @@ detection and recognition models into the ignored `.models` directory. Later
 inference stays local. To validate OCR before setting up Ollama, leave
 `PIXIV_AT_TRANSLATOR_PROVIDER=mock`.
 
-The backend prewarms both PaddleOCR modules and Ollama during application
-startup, so `Application startup complete` now appears after the warmup attempt.
-`GET /health` reports each provider as `ready` or includes its prewarm error.
-Warmup failures are non-fatal so configuration problems can still be inspected.
+### Optional Manga OCR refinement
+
+PaddleOCR remains the fast detector and first-pass recognizer. For better manga
+text recognition, install the Manga OCR extra and enable the selective refiner:
+
+```powershell
+cd backend
+python -m pip install -e ".[local-ocr,manga-ocr,cleanup]"
+```
+
+```dotenv
+PIXIV_AT_MANGA_OCR_ENABLED=true
+PIXIV_AT_MANGA_OCR_MODEL=kha-white/manga-ocr-base
+PIXIV_AT_MANGA_OCR_FORCE_CPU=true
+PIXIV_AT_MANGA_OCR_CONFIDENCE_THRESHOLD=0.78
+PIXIV_AT_MANGA_OCR_PADDING_RATIO=0.01
+```
+
+After PaddleOCR lines are merged, Manga OCR re-recognizes only vertical blocks
+or blocks below the configured Paddle confidence threshold. It receives the
+complete original-resolution block crop without rotation, preserving multi-line
+and vertical context. A Manga OCR result is accepted only when it contains
+Japanese text; missing models, inference errors, or suspicious non-Japanese
+output fall back to the original Paddle text without failing the job. A
+high-confidence Japanese Paddle result is also retained when the two recognizers
+substantially disagree, preventing the specialist pass from regressing clean
+printed text.
+
+The first enablement downloads an additional model of roughly 400 MB. It is
+prewarmed at backend startup and stored under `.models/huggingface`; CPU
+inference adds work only for selected blocks. Restart the backend after enabling
+it.
+
+### Raster cleanup and typesetting
+
+Install the `cleanup` extra shown above and enable the rendered-image path:
+
+```dotenv
+PIXIV_AT_RASTER_RENDERING_ENABLED=true
+PIXIV_AT_TYPESETTING_FONT_PATH=C:\Windows\Fonts\arial.ttf
+PIXIV_AT_INPAINT_RADIUS=3
+```
+
+The renderer searches around each OCR block for a light connected speech-bubble
+interior or the long dark borders of a narration panel. It builds a local
+contrast mask for the Japanese glyphs, expands the mask to include anti-aliased
+edges, and uses OpenCV Telea inpainting to reconstruct the background. English
+is word-wrapped and fitted into the detected container with a real TrueType
+font. If no safe container can be established, it uses the wider `overlay_bbox`
+and an opaque rounded cover instead of inpainting arbitrary artwork.
+
+Completed jobs expose a PNG at `/v1/jobs/{id}/rendered`. The extension displays
+that PNG over the original Pixiv image, so **Show translations** still toggles the
+result instantly. If raster loading fails or rendering is disabled, the existing
+DOM overlays remain the fallback.
+
+The backend prewarms the configured PaddleOCR modules, optional Manga OCR
+refiner, and Ollama during application startup, so `Application startup complete`
+appears after the warmup attempt. `GET /health` reports each provider as `ready`,
+`disabled`, or includes its prewarm error. Warmup failures are non-fatal so
+configuration problems can still be inspected.
 
 ## Performance behavior
 
@@ -109,8 +167,9 @@ Warmup failures are non-fatal so configuration problems can still be inspected.
   translation configuration so changing providers or models does not reuse an
   incompatible result.
 
-Submitting the same artwork again returns the cached overlay without repeating
-OCR or translation. Restart the backend after changing any performance setting.
+Submitting the same artwork again reuses cached OCR and translation. A missing
+PNG is rebuilt from those cached regions without repeating either model stage.
+Restart the backend after changing any performance setting.
 
 ### 3. Run the backend test
 
@@ -123,11 +182,18 @@ python -m unittest discover backend/tests -v
 
 Every completed real or mock job records cache status and millisecond timings for
 cache lookup, image download, image decoding, OCR model loading, detection,
-recognition, OCR overhead,
+recognition, OCR overhead, Manga OCR model loading/inference,
 translation, Ollama model loading/prompt evaluation/generation, and the complete
-backend pipeline. Diagnostics also expose the resized detector dimensions and
-number of recognition crops. The completed result retains each exact OCR source
-string, confidence, orientation, and its paired translation.
+backend pipeline. Raster jobs additionally time bubble detection, mask creation,
+cleanup, typesetting, and PNG encoding. Diagnostics also expose the resized detector dimensions and
+number of recognition crops, Manga OCR selected/refined/fallback counts, and the
+recognition provider used for each final block. The completed result retains each
+exact Paddle source segment, final recognized source string, confidence,
+orientation, paired translation, detected bubble box, cleanup mode, mask size,
+and fitted font size.
+
+Tiny, isolated, low-confidence non-Japanese boxes are discarded after OCR
+refinement so detector noise is not translated into visible cleanup patches.
 
 The backend prints `PIXIV_AT_OCR` as soon as recognition finishes, so source text
 survives even when translation fails, followed by one `PIXIV_AT_DIAGNOSTICS` JSON
