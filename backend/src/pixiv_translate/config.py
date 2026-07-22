@@ -39,7 +39,8 @@ class Settings:
     inpaint_radius: int
     target_language: str
     ollama_url: str
-    ollama_model: str
+    ollama_fast_model: str
+    ollama_quality_model: str
     ollama_timeout_seconds: float
     ollama_keep_alive: str
     result_cache_dir: str
@@ -85,7 +86,16 @@ class Settings:
             target_language=os.getenv("PIXIV_AT_TARGET_LANGUAGE", "English").strip()
             or "English",
             ollama_url=os.getenv("PIXIV_AT_OLLAMA_URL", "http://127.0.0.1:11434").strip(),
-            ollama_model=os.getenv("PIXIV_AT_OLLAMA_MODEL", "").strip(),
+            ollama_fast_model=os.getenv(
+                "PIXIV_AT_OLLAMA_FAST_MODEL",
+                "qwen2.5:1.5b-instruct-q4_K_M",
+            ).strip()
+            or "qwen2.5:1.5b-instruct-q4_K_M",
+            ollama_quality_model=os.getenv(
+                "PIXIV_AT_OLLAMA_QUALITY_MODEL",
+                os.getenv("PIXIV_AT_OLLAMA_MODEL", "translategemma:4b"),
+            ).strip()
+            or "translategemma:4b",
             ollama_timeout_seconds=float(os.getenv("PIXIV_AT_OLLAMA_TIMEOUT_SECONDS", "120")),
             ollama_keep_alive=os.getenv("PIXIV_AT_OLLAMA_KEEP_ALIVE", "30m").strip(),
             result_cache_dir=os.getenv(
@@ -99,8 +109,6 @@ class Settings:
             ),
             max_image_mb=int(os.getenv("PIXIV_AT_MAX_IMAGE_MB", "25")),
         )
-        if settings.translator_provider == "ollama" and not settings.ollama_model:
-            raise ValueError("PIXIV_AT_OLLAMA_MODEL is required when Ollama translation is enabled.")
         if settings.max_image_mb < 1:
             raise ValueError("PIXIV_AT_MAX_IMAGE_MB must be at least 1.")
         if settings.ollama_timeout_seconds <= 0:
