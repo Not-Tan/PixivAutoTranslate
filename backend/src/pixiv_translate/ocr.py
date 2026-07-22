@@ -17,6 +17,7 @@ from .models import BoundingBox
 
 Orientation = Literal["vertical", "horizontal", "unknown"]
 RecognitionProvider = Literal["mock", "paddleocr", "mangaocr"]
+DetectionKind = Literal["paddle", "outlined"]
 
 
 @dataclass(frozen=True)
@@ -26,7 +27,9 @@ class RecognizedRegion:
     confidence: float
     orientation: Orientation = "unknown"
     source_segments: tuple[str, ...] = ()
+    source_segment_bboxes: tuple[BoundingBox, ...] = ()
     recognition_provider: RecognitionProvider = "paddleocr"
+    detection_kind: DetectionKind = "paddle"
 
 
 @dataclass(frozen=True)
@@ -34,6 +37,7 @@ class DetectedRegion:
     bbox: BoundingBox
     confidence: float
     fallback_text: str | None = None
+    kind: DetectionKind = "paddle"
 
 
 @dataclass
@@ -86,7 +90,7 @@ class PaddleOcrExtractor:
     """Two-stage PaddleOCR adapter optimized for large manga artwork."""
 
     DETECTION_MODEL = "PP-OCRv5_mobile_det"
-    RECOGNITION_MODEL = "PP-OCRv5_mobile_rec"
+    RECOGNITION_MODEL = "PP-OCRv5_server_rec"
     # Outlined manga pages can yield several partial columns while still
     # missing an entire edge dialogue group. Two overlapping high-resolution
     # passes remain cheap on CPU and recover those edge groups.
@@ -101,6 +105,7 @@ class PaddleOcrExtractor:
         model_cache_dir: str | None = None,
         detection_max_side: int = 1920,
         recognition_batch_size: int = 8,
+        recognition_model: str = RECOGNITION_MODEL,
     ) -> None:
         if detection_max_side < 1:
             raise ValueError("detection_max_side must be positive.")
@@ -110,6 +115,9 @@ class PaddleOcrExtractor:
         self.model_cache_dir = model_cache_dir
         self.detection_max_side = detection_max_side
         self.recognition_batch_size = recognition_batch_size
+        self.recognition_model = recognition_model.strip()
+        if not self.recognition_model:
+            raise ValueError("recognition_model cannot be empty.")
         self._detector = None
         self._recognizer = None
         self._model_lock = threading.Lock()
@@ -437,6 +445,7 @@ class PaddleOcrExtractor:
                                 / max(1, box_width * box_height),
                             ),
                             fallback_text="?",
+                            kind="outlined",
                         )
                     )
         return proposals
@@ -455,6 +464,7 @@ class PaddleOcrExtractor:
             ),
             confidence=region.confidence,
             fallback_text=region.fallback_text,
+            kind=region.kind,
         )
 
     @classmethod
@@ -525,7 +535,7 @@ class PaddleOcrExtractor:
                 limit_type="max",
             )
             recognizer = TextRecognition(
-                model_name=self.RECOGNITION_MODEL,
+                model_name=self.recognition_model,
                 device=self.device,
                 engine="onnxruntime",
             )
@@ -630,6 +640,8 @@ class PaddleOcrExtractor:
                     source_text=clean_text,
                     confidence=confidence,
                     orientation=cls._orientation(detection.bbox),
+                    source_segment_bboxes=(detection.bbox,),
+                    detection_kind=detection.kind,
                 )
             )
         return recognized
@@ -665,6 +677,7 @@ class PaddleOcrExtractor:
                         source_text=clean_text,
                         confidence=min(1.0, max(0.0, confidence)),
                         orientation=cls._orientation(normalized),
+                        source_segment_bboxes=(normalized,),
                     )
                 )
         return recognized
