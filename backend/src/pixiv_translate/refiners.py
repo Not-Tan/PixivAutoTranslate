@@ -12,6 +12,7 @@ from typing import Protocol
 
 from PIL import Image
 
+from .glossary import TranslationGlossary
 from .ocr import RecognizedRegion
 
 
@@ -63,7 +64,8 @@ class MangaOcrRefiner:
         padding_ratio: float = 0.01,
         force_cpu: bool = False,
         model_cache_dir: str | None = None,
-        max_blocks_per_page: int = 1,
+        max_blocks_per_page: int = 4,
+        glossary: TranslationGlossary | None = None,
     ) -> None:
         if not 0 <= confidence_threshold <= 1:
             raise ValueError("confidence_threshold must be between 0 and 1.")
@@ -77,6 +79,7 @@ class MangaOcrRefiner:
         if max_blocks_per_page < 1:
             raise ValueError("max_blocks_per_page must be positive.")
         self.max_blocks_per_page = max_blocks_per_page
+        self.glossary = glossary or TranslationGlossary()
         if self.model_cache_dir:
             # Configure Hugging Face before PaddleOCR or another dependency can
             # import huggingface_hub and freeze its cache constants.
@@ -108,23 +111,33 @@ class MangaOcrRefiner:
         )
 
     def should_refine(self, region: RecognizedRegion) -> bool:
+        return bool(self.verification_reasons(region))
+
+    def verification_reasons(self, region: RecognizedRegion) -> tuple[str, ...]:
         compact = "".join(
             character
             for character in region.source_text
             if not character.isspace()
         )
         if len(compact) < 2 and region.detection_kind != "outlined":
-            return False
+            return ()
         japanese_density, latin_or_digit_count, meaningful_count = self._selection_evidence(region)
-        substantial_corruption = (
-            latin_or_digit_count >= 1
-            and latin_or_digit_count / max(1, meaningful_count) >= 0.15
-        )
-        return (
-            region.confidence < self._SELECTION_CONFIDENCE
-            or japanese_density < self._SELECTION_JAPANESE_DENSITY
-            or substantial_corruption
-        )
+        japanese_count = len(self._JAPANESE_TEXT.findall(region.source_text))
+        reasons: list[str] = []
+        if region.confidence < self._SELECTION_CONFIDENCE:
+            reasons.append("low_confidence")
+        if japanese_density < self._SELECTION_JAPANESE_DENSITY:
+            reasons.append("low_japanese_density")
+        # Even one ASCII character embedded in an otherwise Japanese block is
+        # useful verification evidence. The old 15% threshold missed isolated
+        # errors such as Dの小屋, trailing "a", and 魔獣D.
+        if latin_or_digit_count and japanese_count:
+            reasons.append("embedded_latin_or_digit")
+        if self.glossary.near_source_matches(region.source_text):
+            reasons.append("glossary_near_match")
+        if meaningful_count == 0 and region.detection_kind == "outlined":
+            reasons.append("outlined_without_text")
+        return tuple(dict.fromkeys(reasons))
 
     def _selection_evidence(self, region: RecognizedRegion) -> tuple[float, int, int]:
         compact = "".join(character for character in region.source_text if not character.isspace())
@@ -234,9 +247,10 @@ class MangaOcrRefiner:
         )
 
     def _selection_priority(self, region: RecognizedRegion) -> tuple[float, ...]:
-        japanese_density, _latin_or_digit_count, meaningful_count = (
+        japanese_density, latin_or_digit_count, meaningful_count = (
             self._selection_evidence(region)
         )
+        near_glossary = bool(self.glossary.near_source_matches(region.source_text))
         area = region.bbox.width * region.bbox.height
         # A high-evidence detector placeholder means Paddle found the styled
         # glyph group but returned no usable text. Recover that missing
@@ -244,6 +258,8 @@ class MangaOcrRefiner:
         # digit or a partially readable block.
         return (
             0.0 if meaningful_count == 0 else 1.0,
+            0.0 if near_glossary else 1.0,
+            0.0 if latin_or_digit_count else 1.0,
             japanese_density,
             region.confidence,
             -area,
@@ -336,6 +352,16 @@ class MangaOcrRefiner:
         ).ratio()
         if region.confidence < self.confidence_threshold:
             return agreement >= self._MIN_LOW_CONFIDENCE_AGREEMENT
+
+        if self.glossary.corroborates_replacement(
+            region.source_text, refined_text
+        ):
+            return agreement >= self._MIN_LOW_CONFIDENCE_AGREEMENT
+
+        paddle_ascii = len(self._LATIN_OR_DIGIT.findall(region.source_text))
+        manga_ascii = len(self._LATIN_OR_DIGIT.findall(refined_text))
+        if paddle_ascii and manga_ascii < paddle_ascii:
+            return agreement >= 0.72
 
         # A specialist result should not displace a strong Japanese Paddle
         # reading when the two models substantially disagree. Identical output
