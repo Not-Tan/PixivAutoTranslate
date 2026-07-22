@@ -75,7 +75,7 @@ PIXIV_AT_OCR_DETECTION_MAX_SIDE=1920
 PIXIV_AT_OCR_RECOGNITION_BATCH_SIZE=8
 PIXIV_AT_OCR_RECOGNITION_MODEL=PP-OCRv5_server_rec
 PIXIV_AT_TRANSLATOR_PROVIDER=ollama
-PIXIV_AT_OLLAMA_MODEL=translategemma:4b
+PIXIV_AT_OLLAMA_MODEL=translategemma:12b-it-q4_K_M
 PIXIV_AT_OLLAMA_KEEP_ALIVE=30m
 PIXIV_AT_RESULT_CACHE_DIR=.cache/results
 PIXIV_AT_JOB_TIMEOUT_SECONDS=600
@@ -85,7 +85,7 @@ PIXIV_AT_LOG_DIR=.cache/logs
 Install Ollama and pull TranslateGemma, the sole translation model:
 
 ```powershell
-ollama pull translategemma:4b
+ollama pull translategemma:12b-it-q4_K_M
 ```
 
 Then start Ollama and the backend:
@@ -116,12 +116,14 @@ PIXIV_AT_MANGA_OCR_MODEL=kha-white/manga-ocr-base
 PIXIV_AT_MANGA_OCR_FORCE_CPU=true
 PIXIV_AT_MANGA_OCR_CONFIDENCE_THRESHOLD=0.78
 PIXIV_AT_MANGA_OCR_PADDING_RATIO=0.01
+PIXIV_AT_MANGA_OCR_MAX_BLOCKS_PER_PAGE=4
 ```
 
 After PaddleOCR lines are merged, Manga OCR re-recognizes only blocks below
-`0.55` confidence, below `0.75` Japanese-character density, or containing
-substantial Latin/digit corruption. Vertical orientation alone does not trigger
-the specialist model. Manga OCR receives the
+`0.55` confidence, below `0.75` Japanese-character density, containing even one
+ASCII letter/digit inside Japanese text, or containing a one-edit near-match to a
+configured katakana glossary term. Up to four suspicious blocks are checked per
+page; clean vertical text alone does not trigger the specialist model. Manga OCR receives the
 complete original-resolution block crop without rotation, preserving multi-line
 and vertical context. Manga OCR output must contain multiple Japanese characters
 and have enough Japanese density. If Paddle found no Japanese, its original
@@ -161,15 +163,27 @@ Free-floating English is anchored near the original image edge and capped at
 color follows reconstructed luminance and receives a restrained contrasting
 outline only when needed.
 
-### Single quality translation
+### Single quality translation and terminology glossary
 
-Every job uses `translategemma:4b` with TranslateGemma's single-user
+Every job uses the 8.1 GB `translategemma:12b-it-q4_K_M` model with TranslateGemma's single-user
 Japanese-to-English prompt and numbered region markers. The prompt explicitly
 preserves every clause, intention, name, honorific, sound effect, and tone
 without summarizing. Output must contain each exact marker once, be nonempty and
 English-only, and meet a conservative source/output completeness check.
 Deficient regions are retried once; a second malformed, Japanese, tofu-box, or
 incomplete result fails clearly instead of being attached to the wrong box.
+
+`backend/glossary.json` is the editable Japanese-to-English terminology source.
+Only terms relevant to the current page are added to the prompt. Exact terms and
+one-character katakana OCR near-matches must use the configured English spelling;
+near-matches are deterministically normalized for the translation prompt while
+the original OCR string remains available in diagnostics. Otherwise that region
+is retried. Editing the glossary changes its digest and
+automatically bypasses results cached with the previous terminology.
+
+The 12B model is the strongest practical local TranslateGemma option for a 16 GB
+machine, but it needs substantially more memory and time than 4B. Close unused
+browser tabs or other memory-heavy programs if Windows begins paging.
 
 The earlier Qwen Fast model is no longer used and may be removed:
 
@@ -217,7 +231,7 @@ any performance setting.
 
 ## Deterministic job completion
 
-Backend and extension `0.4.0` use job protocol `3`. The extension polls
+Backend and extension `0.4.1` use job protocol `3`. The extension polls
 the authoritative job snapshot immediately and every 750 milliseconds; each
 request is aborted after three seconds. Five consecutive request failures become
 an explicit backend-unreachable error. A cache hit may therefore be `completed`
