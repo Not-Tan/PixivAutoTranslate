@@ -1,16 +1,180 @@
+import asyncio
+import tempfile
+import threading
+import time
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
-from pixiv_translate.app import get_rendered_image, store
+import pixiv_translate.app as app_module
+from pixiv_translate.cache import ResultCache
+from pixiv_translate.jobs import JobStore
+from pixiv_translate.models import JobStage, PerformanceDiagnostics, TranslationResult
+from pixiv_translate.runner import RunOutcome, TranslationRunner
+
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\ndeterministic-render"
+
+
+def completed_result(source_url: str | None) -> TranslationResult:
+    result = TranslationResult(
+        image_width=100,
+        image_height=200,
+        source_url=source_url,
+        regions=[],
+        rendered_image_available=True,
+        diagnostics=PerformanceDiagnostics(),
+    )
+    result._rendered_image_bytes = PNG_BYTES
+    return result
+
+
+class FakeRenderedPipeline:
+    renderer = object()
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def prewarm(self) -> dict[str, str]:
+        return {"ocr": "ready", "manga_ocr": "disabled", "translator": "ready"}
+
+    async def process(
+        self,
+        _image_bytes,
+        source_url,
+        on_progress,
+        image_download_ms=None,
+    ) -> TranslationResult:
+        self.calls += 1
+        await on_progress(
+            JobStage.DETECTING,
+            "Detecting text",
+            0.25,
+            {"cache_hit": False},
+        )
+        result = completed_result(source_url)
+        result.diagnostics.image_download_ms = image_download_ms
+        return result
+
+
+class AppApiTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.originals = (
+            app_module.store,
+            app_module.pipeline,
+            app_module.runner,
+        )
+        self.pipeline = FakeRenderedPipeline()
+        self._install_runtime(self.pipeline)
+        self.client = TestClient(app_module.app)
+        self.client.__enter__()
+
+    def tearDown(self) -> None:
+        self.client.__exit__(None, None, None)
+        app_module.store, app_module.pipeline, app_module.runner = self.originals
+        self.temporary.cleanup()
+
+    def _install_runtime(self, pipeline: FakeRenderedPipeline) -> None:
+        app_module.store = JobStore()
+        app_module.pipeline = pipeline
+        app_module.runner = TranslationRunner(
+            pipeline,
+            ResultCache(self.temporary.name, namespace="api-protocol-v2"),
+        )
+
+    def _submit_and_poll(self, payload: bytes = b"image bytes") -> tuple[dict, dict]:
+        accepted_response = self.client.post(
+            "/v1/jobs?source_url=https%3A%2F%2Fi.pximg.net%2Fpage.png",
+            content=payload,
+            headers={"Content-Type": "image/png"},
+        )
+        self.assertEqual(accepted_response.status_code, 202)
+        accepted = accepted_response.json()
+        self.assertEqual(accepted["protocol_version"], 2)
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            response = self.client.get(accepted["status_url"])
+            self.assertEqual(response.status_code, 200)
+            snapshot = response.json()
+            if snapshot["stage"] in {"completed", "failed"}:
+                return accepted, snapshot
+            time.sleep(0.01)
+        self.fail("Job did not reach a terminal snapshot.")
+
+    def test_submit_poll_and_fetch_png_then_repeat_as_cache_hit(self) -> None:
+        accepted, snapshot = self._submit_and_poll()
+
+        self.assertEqual(snapshot["stage"], "completed")
+        self.assertEqual(snapshot["protocol_version"], 2)
+        self.assertEqual(snapshot["message"], "Rendered translation is ready")
+        self.assertEqual(snapshot["progress"], 1)
+        self.assertGreaterEqual(snapshot["revision"], 2)
+        self.assertIsNotNone(snapshot["updated_at"])
+        rendered = self.client.get(accepted["rendered_url"])
+        self.assertEqual(rendered.status_code, 200)
+        self.assertEqual(rendered.content, PNG_BYTES)
+
+        cached_accepted, cached_snapshot = self._submit_and_poll()
+        self.assertEqual(cached_snapshot["stage"], "completed")
+        self.assertTrue(cached_snapshot["result"]["diagnostics"]["cache_hit"])
+        self.assertEqual(self.pipeline.calls, 1)
+        cached_png = self.client.get(cached_accepted["rendered_url"])
+        self.assertEqual(cached_png.content, PNG_BYTES)
+
+    def test_new_runtime_restores_disk_cache_without_pipeline_work(self) -> None:
+        self._submit_and_poll(b"persisted image")
+        self.client.__exit__(None, None, None)
+
+        restarted_pipeline = FakeRenderedPipeline()
+        self._install_runtime(restarted_pipeline)
+        self.client = TestClient(app_module.app)
+        self.client.__enter__()
+        accepted, snapshot = self._submit_and_poll(b"persisted image")
+
+        self.assertEqual(snapshot["stage"], "completed")
+        self.assertTrue(snapshot["result"]["diagnostics"]["cache_hit"])
+        self.assertEqual(restarted_pipeline.calls, 0)
+        self.assertEqual(self.client.get(accepted["rendered_url"]).content, PNG_BYTES)
+
+    def test_six_page_submission_reaches_a_terminal_png_for_every_job(self) -> None:
+        accepted_jobs = []
+        for page in range(6):
+            response = self.client.post(
+                f"/v1/jobs?source_url=https%3A%2F%2Fi.pximg.net%2Fpage-{page}.png",
+                content=f"page-{page}".encode(),
+                headers={"Content-Type": "image/png"},
+            )
+            self.assertEqual(response.status_code, 202)
+            accepted_jobs.append(response.json())
+
+        pending = {job["id"]: job for job in accepted_jobs}
+        completed = {}
+        deadline = time.monotonic() + 3
+        while pending and time.monotonic() < deadline:
+            for job_id, accepted in list(pending.items()):
+                snapshot = self.client.get(accepted["status_url"]).json()
+                if snapshot["stage"] in {"completed", "failed"}:
+                    completed[job_id] = snapshot
+                    del pending[job_id]
+            time.sleep(0.01)
+
+        self.assertEqual(pending, {})
+        self.assertTrue(all(item["stage"] == "completed" for item in completed.values()))
+        for accepted in accepted_jobs:
+            self.assertEqual(self.client.get(accepted["rendered_url"]).content, PNG_BYTES)
 
 
 class RenderedImageEndpointTest(unittest.IsolatedAsyncioTestCase):
     async def test_returns_the_completed_png_artifact(self) -> None:
-        job = store.create()
-        job.rendered_image = b"\x89PNG\r\n\x1a\nrendered"
+        job = app_module.store.create()
+        job.rendered_image = PNG_BYTES
 
-        response = await get_rendered_image(job.id)
+        response = await app_module.get_rendered_image(job.id)
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.media_type, "image/png")
@@ -18,12 +182,115 @@ class RenderedImageEndpointTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["cache-control"], "no-store")
 
     async def test_pending_artifact_returns_conflict(self) -> None:
-        job = store.create()
+        job = app_module.store.create()
 
         with self.assertRaises(HTTPException) as raised:
-            await get_rendered_image(job.id)
+            await app_module.get_rendered_image(job.id)
 
         self.assertEqual(raised.exception.status_code, 409)
+
+
+class TerminalPublicationTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.originals = (
+            app_module.store,
+            app_module.runner,
+            app_module.settings,
+        )
+        app_module.store = JobStore()
+
+    def tearDown(self) -> None:
+        app_module.store, app_module.runner, app_module.settings = self.originals
+
+    async def test_completion_is_published_before_blocking_diagnostics(self) -> None:
+        release = threading.Event()
+        started = threading.Event()
+
+        class ImmediateRunner:
+            async def process(self, *_args, **_kwargs):
+                return RunOutcome(completed_result(None), False, "hash", PNG_BYTES)
+
+        def blocking_diagnostics(*_args):
+            started.set()
+            release.wait(1)
+
+        app_module.runner = ImmediateRunner()
+        job = app_module.store.create()
+        try:
+            with patch.object(app_module, "_write_diagnostics", blocking_diagnostics):
+                await app_module._run_job(job.id, b"image", None, None)
+                snapshot = app_module.store.snapshot(job.id)
+                self.assertEqual(snapshot.stage, JobStage.COMPLETED)
+                self.assertEqual(snapshot.result.image_width, 100)
+                self.assertEqual(app_module.store.get(job.id).rendered_image, PNG_BYTES)
+                self.assertTrue(await asyncio.to_thread(started.wait, 0.25))
+        finally:
+            release.set()
+
+    async def test_completion_survives_diagnostics_exception(self) -> None:
+        class ImmediateRunner:
+            async def process(self, *_args, **_kwargs):
+                return RunOutcome(completed_result(None), False, "hash", PNG_BYTES)
+
+        def broken_diagnostics(*_args):
+            raise RuntimeError("logger broke")
+
+        app_module.runner = ImmediateRunner()
+        job = app_module.store.create()
+        with patch.object(app_module, "_write_diagnostics", broken_diagnostics):
+            await app_module._run_job(job.id, b"image", None, None)
+            await asyncio.sleep(0.02)
+
+        self.assertEqual(app_module.store.snapshot(job.id).stage, JobStage.COMPLETED)
+
+    async def test_watchdog_publishes_failed_terminal_snapshot(self) -> None:
+        class HungRunner:
+            async def process(self, *_args, **_kwargs):
+                await asyncio.sleep(0.05)
+
+        app_module.runner = HungRunner()
+        app_module.settings = replace(
+            app_module.settings,
+            job_timeout_seconds=0.01,
+        )
+        job = app_module.store.create()
+
+        await app_module._run_job(job.id, b"image", None, None)
+
+        snapshot = app_module.store.snapshot(job.id)
+        self.assertEqual(snapshot.stage, JobStage.FAILED)
+        self.assertEqual(snapshot.progress, 1)
+        self.assertIn("timed out", snapshot.error)
+
+
+class JobSnapshotTest(unittest.TestCase):
+    def test_each_transition_updates_authoritative_snapshot_fields(self) -> None:
+        store = JobStore()
+        job = store.create()
+        first = store.snapshot(job.id)
+        store.add_event(job.id, JobStage.DETECTING, "Detecting", 0.25)
+        second = store.snapshot(job.id)
+
+        self.assertEqual(first.revision, 1)
+        self.assertEqual(second.revision, 2)
+        self.assertEqual(second.message, "Detecting")
+        self.assertEqual(second.progress, 0.25)
+        self.assertGreaterEqual(second.updated_at, first.updated_at)
+        self.assertEqual(second.protocol_version, 2)
+
+    def test_log_sanitizer_never_retains_binary_payloads(self) -> None:
+        sanitized = app_module._without_binary(
+            {"job_id": "one", "payload": [b"image bytes"]}
+        )
+        self.assertEqual(sanitized["payload"], ["<binary omitted>"])
+
+    def test_completed_sse_event_remains_json_serializable(self) -> None:
+        store = JobStore()
+        job = store.create()
+        event = store.complete(job.id, completed_result(None), PNG_BYTES, "Ready")
+
+        payload = event.model_dump(mode="json")["payload"]
+        self.assertEqual(payload["result"]["image_width"], 100)
 
 
 if __name__ == "__main__":
