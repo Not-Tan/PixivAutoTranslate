@@ -14,6 +14,9 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.model_cache_dir, ".models")
         self.assertEqual(settings.ocr_detection_max_side, 1920)
         self.assertEqual(settings.ocr_recognition_batch_size, 8)
+        self.assertFalse(settings.manga_ocr_enabled)
+        self.assertEqual(settings.manga_ocr_model, "kha-white/manga-ocr-base")
+        self.assertEqual(settings.manga_ocr_confidence_threshold, 0.78)
         self.assertEqual(settings.ollama_keep_alive, "30m")
         self.assertEqual(settings.result_cache_dir, ".cache/results")
 
@@ -24,6 +27,27 @@ class SettingsTest(unittest.TestCase):
             clear=True,
         ):
             with self.assertRaisesRegex(ValueError, "OLLAMA_MODEL"):
+                Settings.from_env()
+
+    def test_invalid_manga_ocr_boolean_is_rejected(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"PIXIV_AT_MANGA_OCR_ENABLED": "sometimes"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "true or false"):
+                Settings.from_env()
+
+    def test_manga_ocr_requires_paddle_detection(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "PIXIV_AT_MANGA_OCR_ENABLED": "true",
+                "PIXIV_AT_OCR_PROVIDER": "mock",
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "requires.*paddleocr"):
                 Settings.from_env()
 
 
