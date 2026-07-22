@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from time import perf_counter
 
 from .cache import ResultCache
-from .models import JobStage, PerformanceDiagnostics, TranslationResult
+from .models import JobStage, TranslationResult
 from .pipeline import ProgressCallback, TranslationPipeline
 
 
@@ -14,6 +14,7 @@ class RunOutcome:
     result: TranslationResult
     cache_hit: bool
     content_hash: str
+    rendered_image_bytes: bytes | None = None
 
 
 class TranslationRunner:
@@ -49,18 +50,37 @@ class TranslationRunner:
                     0.9,
                     {"cache_hit": True, "content_hash": content_hash},
                 )
-                cached = cached.model_copy(
+                cached.source_url = source_url
+                cached.diagnostics = cached.diagnostics.model_copy(
                     update={
-                        "source_url": source_url,
-                        "diagnostics": PerformanceDiagnostics(
-                            cache_hit=True,
-                            cache_lookup_ms=cache_lookup_ms,
-                            image_download_ms=image_download_ms,
-                            backend_pipeline_ms=cache_lookup_ms,
-                        ),
+                        "cache_hit": True,
+                        "cache_lookup_ms": cache_lookup_ms,
+                        "image_download_ms": image_download_ms,
                     }
                 )
-                return RunOutcome(cached, True, content_hash)
+                rendered_image = cached._rendered_image_bytes
+                if (
+                    getattr(self.pipeline, "renderer", None) is not None
+                    and rendered_image is None
+                ):
+                    await on_progress(
+                        JobStage.INPAINTING,
+                        "Rendering cached translation into the source image",
+                        0.95,
+                        {"cache_hit": True, "mode": "raster"},
+                    )
+                    rendered_image = await self.pipeline.render_cached(
+                        image_bytes, cached
+                    )
+                cached.diagnostics.backend_pipeline_ms = (
+                    cache_lookup_ms + (cached.diagnostics.raster_total_ms or 0)
+                )
+                return RunOutcome(
+                    cached,
+                    True,
+                    content_hash,
+                    rendered_image,
+                )
 
             result = await self.pipeline.process(
                 image_bytes,
@@ -74,4 +94,9 @@ class TranslationRunner:
                 source_url,
                 result,
             )
-            return RunOutcome(result, False, content_hash)
+            return RunOutcome(
+                result,
+                False,
+                content_hash,
+                result._rendered_image_bytes,
+            )
