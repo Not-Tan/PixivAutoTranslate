@@ -202,6 +202,7 @@ function logDiagnostics(result) {
     translated_text: region.translated_text,
     confidence: Number(region.confidence || 0).toFixed(4),
     orientation: region.orientation,
+    recognition_provider: region.recognition_provider,
   }));
   console.groupCollapsed(
     `[Pixiv AutoTranslate] ${regions.length} OCR region(s), ` +
