@@ -40,6 +40,26 @@ class FakePipeline:
         return result
 
 
+class FakeRenderedPipeline(FakePipeline):
+    renderer = object()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.render_calls = 0
+
+    async def process(self, *args, **kwargs):
+        result = await super().process(*args, **kwargs)
+        result.rendered_image_available = True
+        result._rendered_image_bytes = b"fresh-png"
+        return result
+
+    async def render_cached(self, _image_bytes, result):
+        self.render_calls += 1
+        result.rendered_image_available = True
+        result._rendered_image_bytes = b"rebuilt-png"
+        return result._rendered_image_bytes
+
+
 async def ignore_progress(*_args):
     return None
 
@@ -92,6 +112,29 @@ class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(pipeline.calls, 2)
             self.assertEqual(pipeline.max_active, 1)
+
+    async def test_disk_cached_translation_rebuilds_only_the_raster(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            first_pipeline = FakeRenderedPipeline()
+            first_runner = TranslationRunner(
+                first_pipeline,
+                ResultCache(directory, "render-test"),
+            )
+            await first_runner.process(b"image", None, ignore_progress)
+
+            cached_pipeline = FakeRenderedPipeline()
+            cached_runner = TranslationRunner(
+                cached_pipeline,
+                ResultCache(directory, "render-test"),
+            )
+            outcome = await cached_runner.process(
+                b"image", None, ignore_progress
+            )
+
+            self.assertTrue(outcome.cache_hit)
+            self.assertEqual(cached_pipeline.calls, 0)
+            self.assertEqual(cached_pipeline.render_calls, 1)
+            self.assertEqual(outcome.rendered_image_bytes, b"rebuilt-png")
 
 
 if __name__ == "__main__":
