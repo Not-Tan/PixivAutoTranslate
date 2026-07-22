@@ -13,6 +13,7 @@ class ImageOverlay {
   constructor(image) {
     this.image = image;
     this.rasterObjectUrl = null;
+    this.jobWatcher = null;
     this.host = document.createElement("div");
     this.host.dataset.pixivAutoTranslate = "overlay";
     this.shadow = this.host.attachShadow({ mode: "closed" });
@@ -134,6 +135,15 @@ class ImageOverlay {
     this.rasterObjectUrl = null;
   }
 
+  replaceJobWatcher(watcher) {
+    this.jobWatcher?.cancel();
+    this.jobWatcher = watcher;
+  }
+
+  clearJobWatcher(watcher) {
+    if (this.jobWatcher === watcher) this.jobWatcher = null;
+  }
+
   fitRegions() {
     for (const node of this.root.querySelectorAll(".region")) {
       const textNode = node.querySelector(".region-text");
@@ -152,6 +162,8 @@ class ImageOverlay {
 
   destroy() {
     this.resizeObserver.disconnect();
+    this.jobWatcher?.cancel();
+    this.jobWatcher = null;
     this.revokeRasterUrl();
     this.host.remove();
     controllers.delete(this.image);
@@ -185,37 +197,32 @@ async function translateImage(image, force = false) {
 
 function watchJob(job, overlay) {
   const backend = settings.backendUrl.replace(/\/$/, "");
-  const source = new EventSource(`${backend}${job.events_url}`);
-  const progressStages = ["queued", "detecting", "recognizing", "translating", "inpainting"];
-
-  for (const stage of progressStages) {
-    source.addEventListener(stage, (message) => {
-      const event = JSON.parse(message.data);
+  overlay.jobWatcher?.cancel();
+  let watcher;
+  watcher = globalThis.PixivAutoTranslateJobs.createJobWatcher({
+    backendUrl: backend,
+    job,
+    onProgress(event) {
+      if (overlay.jobWatcher !== watcher) return;
       overlay.setProgress(event);
-      if (stage === "recognizing") logOcrDiagnostics(event.payload);
-    });
-  }
-
-  source.addEventListener("completed", (message) => {
-    const event = JSON.parse(message.data);
-    const result = event.payload.result;
-    logDiagnostics(result);
-    const renderedUrl = job.rendered_url ? `${backend}${job.rendered_url}` : null;
-    void overlay.render(result, renderedUrl);
-    source.close();
+      if (event.stage === "recognizing") logOcrDiagnostics(event.payload);
+    },
+    onCompleted(result) {
+      if (overlay.jobWatcher !== watcher) return;
+      overlay.clearJobWatcher(watcher);
+      logDiagnostics(result);
+      const renderedUrl = job.rendered_url
+        ? `${backend}${job.rendered_url}`
+        : null;
+      void overlay.render(result, renderedUrl);
+    },
+    onFailed(message) {
+      if (overlay.jobWatcher !== watcher) return;
+      overlay.clearJobWatcher(watcher);
+      overlay.fail(message || "Translation failed.");
+    },
   });
-
-  source.addEventListener("failed", (message) => {
-    const event = JSON.parse(message.data);
-    overlay.fail(event.message || "Translation failed.");
-    source.close();
-  });
-
-  source.onerror = () => {
-    if (source.readyState === EventSource.CLOSED) {
-      overlay.fail("Lost connection to the local backend.");
-    }
-  };
+  overlay.replaceJobWatcher(watcher);
 }
 
 function logOcrDiagnostics(payload) {
