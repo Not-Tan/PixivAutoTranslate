@@ -27,11 +27,18 @@ class ImageOverlay {
         }
         .region {
           position: absolute; display: flex; align-items: center; justify-content: center;
-          box-sizing: border-box; overflow: hidden; padding: 4px; border-radius: 5px;
+          box-sizing: border-box; overflow: hidden;
+          padding: clamp(6px, 2.4%, 14px); border-radius: 6px;
           background: rgba(255, 255, 255, .92); color: #111827; text-align: center;
-          font: 700 clamp(10px, 1.7vw, 24px)/1.15 system-ui, sans-serif;
-          text-wrap: balance; overflow-wrap: anywhere;
+          font-family: "Segoe UI", system-ui, sans-serif; font-weight: 700;
           text-shadow: 0 1px 0 white; box-shadow: 0 0 0 1px rgba(17, 24, 39, .16);
+        }
+        .region.paragraph { text-align: left; }
+        .region-text {
+          display: block; box-sizing: border-box; width: 100%; max-width: 100%;
+          margin: 0; white-space: normal; text-wrap: wrap;
+          overflow-wrap: normal; word-break: normal; hyphens: none;
+          font-size: 8px; line-height: 1.2;
         }
         .hidden { display: none; }
       </style>
@@ -39,6 +46,8 @@ class ImageOverlay {
     this.root = this.shadow.querySelector(".root");
     this.status = this.shadow.querySelector(".status");
     document.documentElement.append(this.host);
+    this.resizeObserver = new ResizeObserver(() => this.fitRegions());
+    this.resizeObserver.observe(this.host);
     this.updatePosition();
   }
 
@@ -67,7 +76,14 @@ class ImageOverlay {
     for (const region of result.regions || []) {
       const node = document.createElement("div");
       node.className = "region";
-      node.textContent = region.translated_text;
+      const paragraph = String(region.translated_text || "")
+        .replace(/\s+/g, " ")
+        .trim();
+      node.classList.toggle("paragraph", paragraph.length > 48);
+      const textNode = document.createElement("span");
+      textNode.className = "region-text";
+      textNode.textContent = paragraph;
+      node.append(textNode);
       node.title = region.source_text;
       const box = region.overlay_bbox || region.source_bbox || region.bbox;
       Object.assign(node.style, {
@@ -79,6 +95,18 @@ class ImageOverlay {
       this.root.append(node);
     }
     this.status.classList.add("hidden");
+    requestAnimationFrame(() => this.fitRegions());
+  }
+
+  fitRegions() {
+    for (const node of this.root.querySelectorAll(".region")) {
+      const textNode = node.querySelector(".region-text");
+      if (!textNode) continue;
+      const fitKey = `${node.clientWidth}x${node.clientHeight}:${textNode.textContent}`;
+      if (node.dataset.fitKey === fitKey) continue;
+      node.dataset.fitKey = fitKey;
+      globalThis.PixivAutoTranslateTextFit.fitText(node, textNode);
+    }
   }
 
   fail(message) {
@@ -87,6 +115,7 @@ class ImageOverlay {
   }
 
   destroy() {
+    this.resizeObserver.disconnect();
     this.host.remove();
     controllers.delete(this.image);
   }
