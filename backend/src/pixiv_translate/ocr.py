@@ -16,6 +16,7 @@ from .models import BoundingBox
 
 
 Orientation = Literal["vertical", "horizontal", "unknown"]
+RecognitionProvider = Literal["mock", "paddleocr", "mangaocr"]
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class RecognizedRegion:
     confidence: float
     orientation: Orientation = "unknown"
     source_segments: tuple[str, ...] = ()
+    recognition_provider: RecognitionProvider = "paddleocr"
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,7 @@ class MockTextExtractor:
                     source_text="デモテキスト",
                     confidence=0.99,
                     orientation="vertical",
+                    recognition_provider="mock",
                 )
             ],
             timings=OcrTimings(),
