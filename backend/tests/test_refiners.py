@@ -2,6 +2,7 @@ import unittest
 
 from PIL import Image
 
+from pixiv_translate.glossary import GlossaryEntry, TranslationGlossary
 from pixiv_translate.models import BoundingBox
 from pixiv_translate.ocr import RecognizedRegion
 from pixiv_translate.refiners import MangaOcrRefiner
@@ -73,8 +74,8 @@ class MangaOcrRefinerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.regions, [original])
         self.assertEqual(result.timings.fallback_blocks, 1)
 
-    async def test_default_selection_is_capped_at_one_crop_per_page(self) -> None:
-        model = FakeMangaOcr(["魔力が弱くなった"])
+    async def test_default_verification_can_check_four_suspicious_blocks(self) -> None:
+        model = FakeMangaOcr(["スバルを探しています", "魔力が弱くなった"])
         refiner = MangaOcrRefiner()
         refiner._model = model
         regions = [
@@ -92,10 +93,43 @@ class MangaOcrRefinerTest(unittest.IsolatedAsyncioTestCase):
 
         result = await refiner.refine(Image.new("RGB", (300, 400), "white"), regions)
 
-        self.assertEqual(result.timings.selected_blocks, 1)
-        self.assertEqual(len(model.crops), 1)
+        self.assertEqual(result.timings.selected_blocks, 2)
+        self.assertEqual(len(model.crops), 2)
         self.assertEqual(result.regions[0].recognition_provider, "mangaocr")
-        self.assertEqual(result.regions[1].recognition_provider, "paddleocr")
+        self.assertEqual(result.regions[1].recognition_provider, "mangaocr")
+
+    async def test_isolated_ascii_corruption_triggers_verification_and_can_be_removed(self) -> None:
+        refiner = MangaOcrRefiner()
+        refiner._model = FakeMangaOcr(["今夜はこの先にあるワシの小屋で休むといい"])
+        original = RecognizedRegion(
+            bbox=BoundingBox(x=0.05, y=0.05, width=0.25, height=0.7),
+            source_text="今夜はこの先にあるDの小屋で休むといa",
+            confidence=0.94,
+            orientation="vertical",
+        )
+
+        result = await refiner.refine(Image.new("RGB", (400, 700), "white"), [original])
+
+        self.assertIn("embedded_latin_or_digit", refiner.verification_reasons(original))
+        self.assertEqual(result.regions[0].source_text, "今夜はこの先にあるワシの小屋で休むといい")
+        self.assertEqual(result.regions[0].recognition_provider, "mangaocr")
+
+    async def test_glossary_near_match_verifies_and_restores_subaru(self) -> None:
+        glossary = TranslationGlossary([GlossaryEntry("スバル", "Subaru")])
+        refiner = MangaOcrRefiner(glossary=glossary)
+        refiner._model = FakeMangaOcr(["スバルも私を探してるだろうし"])
+        original = RecognizedRegion(
+            bbox=BoundingBox(x=0.05, y=0.3, width=0.2, height=0.6),
+            source_text="スベルも私を探してるだろうし",
+            confidence=0.96,
+            orientation="vertical",
+        )
+
+        result = await refiner.refine(Image.new("RGB", (400, 700), "white"), [original])
+
+        self.assertIn("glossary_near_match", refiner.verification_reasons(original))
+        self.assertEqual(result.regions[0].source_text, "スバルも私を探してるだろうし")
+        self.assertEqual(result.regions[0].recognition_provider, "mangaocr")
 
     async def test_large_missing_text_placeholder_outranks_tiny_digit_noise(self) -> None:
         model = FakeMangaOcr(["スバルを探しています"])
