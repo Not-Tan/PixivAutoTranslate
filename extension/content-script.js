@@ -124,13 +124,17 @@ function watchJob(job, overlay) {
 
   for (const stage of progressStages) {
     source.addEventListener(stage, (message) => {
-      overlay.setProgress(JSON.parse(message.data));
+      const event = JSON.parse(message.data);
+      overlay.setProgress(event);
+      if (stage === "recognizing") logOcrDiagnostics(event.payload);
     });
   }
 
   source.addEventListener("completed", (message) => {
     const event = JSON.parse(message.data);
-    overlay.render(event.payload.result);
+    const result = event.payload.result;
+    logDiagnostics(result);
+    overlay.render(result);
     source.close();
   });
 
@@ -145,6 +149,34 @@ function watchJob(job, overlay) {
       overlay.fail("Lost connection to the local backend.");
     }
   };
+}
+
+function logOcrDiagnostics(payload) {
+  if (!payload) return;
+  console.groupCollapsed(
+    `[Pixiv AutoTranslate] OCR recognized ${payload.region_count || 0} region(s)`
+  );
+  console.table([payload.ocr_timings_ms || {}]);
+  console.table(payload.recognized_text || []);
+  console.groupEnd();
+}
+
+function logDiagnostics(result) {
+  const timings = result.diagnostics || {};
+  const regions = (result.regions || []).map((region) => ({
+    id: region.id,
+    source_text: region.source_text,
+    translated_text: region.translated_text,
+    confidence: Number(region.confidence || 0).toFixed(4),
+    orientation: region.orientation,
+  }));
+  console.groupCollapsed(
+    `[Pixiv AutoTranslate] ${regions.length} OCR region(s), ` +
+      `${Math.round(timings.backend_pipeline_ms || 0)} ms backend`
+  );
+  console.table([timings]);
+  console.table(regions);
+  console.groupEnd();
 }
 
 function isCandidate(image, imageUrl) {
@@ -205,4 +237,3 @@ void chrome.storage.local.get(DEFAULT_SETTINGS).then((saved) => {
   if (settings.autoTranslate) scheduleScan();
   updateOverlayPositions();
 });
-

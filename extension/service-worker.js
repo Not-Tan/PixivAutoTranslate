@@ -30,6 +30,7 @@ async function submitImage(imageUrl) {
   const { backendUrl } = await chrome.storage.local.get(DEFAULT_SETTINGS);
   const backend = normalizeBackendUrl(backendUrl);
 
+  const downloadStarted = performance.now();
   const imageResponse = await fetch(url.href, {
     credentials: "include",
     cache: "force-cache",
@@ -39,8 +40,10 @@ async function submitImage(imageUrl) {
   }
 
   const image = await imageResponse.blob();
+  const downloadMs = performance.now() - downloadStarted;
   const endpoint = new URL("/v1/jobs", `${backend}/`);
   endpoint.searchParams.set("source_url", url.href);
+  endpoint.searchParams.set("download_ms", downloadMs.toFixed(3));
 
   const jobResponse = await fetch(endpoint.href, {
     method: "POST",
@@ -68,4 +71,3 @@ function normalizeBackendUrl(value) {
   }
   return url.href.replace(/\/$/, "");
 }
-
