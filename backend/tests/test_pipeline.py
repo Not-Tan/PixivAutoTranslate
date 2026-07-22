@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from io import BytesIO
 
 from PIL import Image
@@ -11,6 +12,7 @@ from pixiv_translate.ocr import (
     RecognizedRegion,
 )
 from pixiv_translate.pipeline import TranslationPipeline
+from pixiv_translate.refiners import BlockRefinement, RefinementTimings
 from pixiv_translate.translators import TranslationOutput, TranslationTimings
 
 
@@ -270,6 +272,84 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recognition_payload["region_count"], 2)
         self.assertEqual(recognition_payload["block_count"], 1)
         self.assertEqual(len(recognition_payload["recognized_text"]), 2)
+
+    async def test_manga_ocr_refines_a_merged_block_before_translation(self) -> None:
+        class Extractor:
+            async def extract(self, _image):
+                return OcrExtraction(
+                    regions=[
+                        RecognizedRegion(
+                            bbox=BoundingBox(
+                                x=0.13, y=0.12, width=0.04, height=0.68
+                            ),
+                            source_text="Paddle left",
+                            confidence=0.82,
+                            orientation="vertical",
+                        ),
+                        RecognizedRegion(
+                            bbox=BoundingBox(
+                                x=0.18, y=0.08, width=0.04, height=0.72
+                            ),
+                            source_text="Paddle right",
+                            confidence=0.88,
+                            orientation="vertical",
+                        ),
+                    ],
+                    timings=OcrTimings(total_ms=1),
+                )
+
+        class Refiner:
+            received = None
+
+            async def refine(self, _image, regions):
+                self.received = regions
+                return BlockRefinement(
+                    regions=[
+                        replace(
+                            regions[0],
+                            source_text="マンガOCRの全文",
+                            recognition_provider="mangaocr",
+                        )
+                    ],
+                    timings=RefinementTimings(
+                        inference_ms=20,
+                        total_ms=21,
+                        selected_blocks=1,
+                        refined_blocks=1,
+                    ),
+                )
+
+        class Translator:
+            received = None
+
+            async def translate(self, ordered_text):
+                self.received = ordered_text
+                return TranslationOutput(
+                    texts=["refined translation"],
+                    timings=TranslationTimings(total_ms=1),
+                )
+
+        image_file = BytesIO()
+        Image.new("RGB", (100, 100), "white").save(image_file, format="PNG")
+        refiner = Refiner()
+        translator = Translator()
+
+        async def progress(*_args):
+            return None
+
+        result = await TranslationPipeline(
+            Extractor(), translator, refiner
+        ).process(image_file.getvalue(), None, progress)
+
+        self.assertEqual(len(refiner.received), 1)
+        self.assertEqual(
+            refiner.received[0].source_segments,
+            ("Paddle right", "Paddle left"),
+        )
+        self.assertEqual(translator.received, ["マンガOCRの全文"])
+        self.assertEqual(result.regions[0].recognition_provider, "mangaocr")
+        self.assertEqual(result.diagnostics.manga_ocr_selected_blocks, 1)
+        self.assertEqual(result.diagnostics.manga_ocr_refined_blocks, 1)
 
     def test_vertical_overlay_expands_around_source_center(self) -> None:
         region = RecognizedRegion(
