@@ -83,6 +83,7 @@ class MangaOcrRefinerTest(unittest.IsolatedAsyncioTestCase):
                 source_text=text,
                 confidence=confidence,
                 orientation="vertical",
+                detection_kind="outlined" if text == "?" else "paddle",
             )
             for index, (text, confidence) in enumerate(
                 (("?", 0.85), ("魔力が弱くなたab", 0.5))
@@ -112,6 +113,7 @@ class MangaOcrRefinerTest(unittest.IsolatedAsyncioTestCase):
                 source_text="?",
                 confidence=0.85,
                 orientation="vertical",
+                detection_kind="outlined",
             ),
         ]
 
@@ -134,6 +136,40 @@ class MangaOcrRefinerTest(unittest.IsolatedAsyncioTestCase):
         result = await refiner.refine(Image.new("RGB", (200, 300), "white"), [original])
         self.assertEqual(result.regions, [original])
         self.assertEqual(result.timings.refined_blocks, 0)
+
+    async def test_short_mixed_script_name_can_refine_to_emilia(self) -> None:
+        refiner = MangaOcrRefiner()
+        refiner._model = FakeMangaOcr(["エミリア"])
+        original = RecognizedRegion(
+            bbox=BoundingBox(x=0.72, y=0.05, width=0.12, height=0.35),
+            source_text="Hッリア",
+            confidence=0.7,
+            orientation="vertical",
+        )
+
+        result = await refiner.refine(
+            Image.new("RGB", (300, 500), "white"), [original]
+        )
+
+        self.assertEqual(result.regions[0].source_text, "エミリア")
+        self.assertEqual(result.regions[0].recognition_provider, "mangaocr")
+
+    async def test_disagreeing_or_implausibly_long_manga_text_is_rejected(self) -> None:
+        refiner = MangaOcrRefiner()
+        refiner._model = FakeMangaOcr(["まったく異なる長すぎる文章です"])
+        original = RecognizedRegion(
+            bbox=BoundingBox(x=0.1, y=0.1, width=0.18, height=0.5),
+            source_text="エミリアH",
+            confidence=0.7,
+            orientation="vertical",
+        )
+
+        result = await refiner.refine(
+            Image.new("RGB", (300, 500), "white"), [original]
+        )
+
+        self.assertEqual(result.regions, [original])
+        self.assertEqual(result.timings.fallback_blocks, 1)
 
     async def test_tiny_detection_cannot_be_promoted_by_manga_ocr(self) -> None:
         refiner = MangaOcrRefiner()
