@@ -30,8 +30,13 @@ class TranslationOutput:
 class Translator(Protocol):
     async def translate(self, ordered_text: list[str]) -> TranslationOutput: ...
 
+    async def prewarm(self) -> None: ...
+
 
 class MockTranslator:
+    async def prewarm(self) -> None:
+        return None
+
     async def translate(self, ordered_text: list[str]) -> TranslationOutput:
         return TranslationOutput(
             texts=[
@@ -60,16 +65,23 @@ class OllamaTranslator:
         target_language: str = "English",
         base_url: str = "http://127.0.0.1:11434",
         timeout_seconds: float = 120,
+        keep_alive: str = "30m",
     ) -> None:
         parsed = urlparse(base_url)
         if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Ollama URL must be an HTTP loopback address.")
         if not model.strip():
             raise ValueError("An Ollama model name is required.")
+        if not keep_alive.strip():
+            raise ValueError("Ollama keep_alive cannot be empty.")
         self.model = model.strip()
         self.target_language = target_language
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self.keep_alive = keep_alive.strip()
+
+    async def prewarm(self) -> None:
+        await asyncio.to_thread(self._prewarm_request)
 
     async def translate(self, ordered_text: list[str]) -> TranslationOutput:
         if not ordered_text:
@@ -134,11 +146,27 @@ class OllamaTranslator:
                 {"role": "user", "content": prompt},
             ],
             "stream": False,
+            "keep_alive": self.keep_alive,
             "format": schema,
             "options": {"temperature": 0},
         }
+
+        return self._post_json("/api/chat", payload)
+
+    def _prewarm_request(self) -> dict:
+        return self._post_json(
+            "/api/generate",
+            {
+                "model": self.model,
+                "prompt": "",
+                "stream": False,
+                "keep_alive": self.keep_alive,
+            },
+        )
+
+    def _post_json(self, path: str, payload: dict) -> dict:
         request = Request(
-            f"{self.base_url}/api/chat",
+            f"{self.base_url}{path}",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
