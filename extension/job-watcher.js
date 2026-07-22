@@ -1,10 +1,10 @@
 (() => {
-  const PROTOCOL_VERSION = 2;
+  const PROTOCOL_VERSION = 3;
   const DEFAULT_POLL_INTERVAL_MS = 750;
   const DEFAULT_REQUEST_TIMEOUT_MS = 3_000;
   const DEFAULT_MAX_CONSECUTIVE_FAILURES = 5;
   const PROTOCOL_MISMATCH_MESSAGE =
-    "Extension/backend protocol mismatch. Restart the backend, reload extension 0.3.0, and fully refresh this Pixiv tab.";
+    "Extension/backend protocol mismatch. Restart the backend, reload extension 0.4.0, and fully refresh this Pixiv tab.";
 
   function endpoint(backendUrl, path) {
     const backend = String(backendUrl || "").replace(/\/$/, "");
