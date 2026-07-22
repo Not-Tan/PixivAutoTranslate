@@ -17,6 +17,9 @@ class SettingsTest(unittest.TestCase):
         self.assertFalse(settings.manga_ocr_enabled)
         self.assertEqual(settings.manga_ocr_model, "kha-white/manga-ocr-base")
         self.assertEqual(settings.manga_ocr_confidence_threshold, 0.78)
+        self.assertFalse(settings.raster_rendering_enabled)
+        self.assertIsNone(settings.typesetting_font_path)
+        self.assertEqual(settings.inpaint_radius, 3)
         self.assertEqual(settings.ollama_keep_alive, "30m")
         self.assertEqual(settings.result_cache_dir, ".cache/results")
 
@@ -48,6 +51,15 @@ class SettingsTest(unittest.TestCase):
             clear=True,
         ):
             with self.assertRaisesRegex(ValueError, "requires.*paddleocr"):
+                Settings.from_env()
+
+    def test_invalid_inpaint_radius_is_rejected(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"PIXIV_AT_INPAINT_RADIUS": "0"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "INPAINT_RADIUS"):
                 Settings.from_env()
 
 
