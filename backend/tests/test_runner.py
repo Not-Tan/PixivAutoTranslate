@@ -22,10 +22,9 @@ class FakePipeline:
         self.calls = 0
         self.active = 0
         self.max_active = 0
-        self.modes = []
 
-    async def cache_identity(self, translation_mode):
-        return f"{translation_mode}:fake@digest"
+    async def cache_identity(self):
+        return "translategemma:4b@fake-digest"
 
     async def process(
         self,
@@ -33,17 +32,14 @@ class FakePipeline:
         source_url,
         _on_progress,
         image_download_ms=None,
-        translation_mode="fast",
     ):
         self.calls += 1
         self.active += 1
         self.max_active = max(self.max_active, self.active)
-        self.modes.append(translation_mode)
         await asyncio.sleep(0.02)
         self.active -= 1
         result = result_for(source_url)
-        result.translation_mode = translation_mode
-        result.translation_model = f"fake-{translation_mode}"
+        result.translation_model = "translategemma:4b"
         result.diagnostics.image_download_ms = image_download_ms
         return result
 
@@ -155,23 +151,17 @@ class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pipeline.calls, 2)
             self.assertEqual(pipeline.max_active, 1)
 
-    async def test_fast_and_quality_use_separate_cache_variants(self) -> None:
+    async def test_single_model_identity_reuses_one_cache_variant(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             pipeline = FakePipeline()
-            runner = TranslationRunner(pipeline, ResultCache(directory, "modes"))
+            runner = TranslationRunner(pipeline, ResultCache(directory, "single-model"))
 
-            fast = await runner.process(b"image", None, ignore_progress, translation_mode="fast")
-            quality = await runner.process(
-                b"image", None, ignore_progress, translation_mode="quality"
-            )
-            cached_fast = await runner.process(
-                b"image", None, ignore_progress, translation_mode="fast"
-            )
+            first = await runner.process(b"image", None, ignore_progress)
+            cached = await runner.process(b"image", None, ignore_progress)
 
-            self.assertFalse(fast.cache_hit)
-            self.assertFalse(quality.cache_hit)
-            self.assertTrue(cached_fast.cache_hit)
-            self.assertEqual(pipeline.modes, ["fast", "quality"])
+            self.assertFalse(first.cache_hit)
+            self.assertTrue(cached.cache_hit)
+            self.assertEqual(pipeline.calls, 1)
 
     async def test_disk_cached_translation_restores_the_raster(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
