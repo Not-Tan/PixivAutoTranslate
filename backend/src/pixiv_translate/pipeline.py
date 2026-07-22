@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import math
 import re
+from difflib import SequenceMatcher
 from dataclasses import dataclass
 from io import BytesIO
 from time import perf_counter
@@ -21,7 +21,7 @@ from .models import (
 from .ocr import MockTextExtractor, RecognizedRegion, TextExtractor
 from .refiners import BlockRefiner, RefinementTimings
 from .rendering import RasterRenderer, RasterTimings
-from .translators import MockTranslator, TranslationMode, Translator
+from .translators import MockTranslator, Translator
 
 try:
     import numpy as np
@@ -90,11 +90,11 @@ class TranslationPipeline:
                 status[name] = "ready"
         return status
 
-    async def cache_identity(self, translation_mode: TranslationMode) -> str:
+    async def cache_identity(self) -> str:
         identity = getattr(self.translator, "cache_identity", None)
         if identity is None:
-            return f"{translation_mode}:{self.translator.__class__.__name__}"
-        return await identity(translation_mode)
+            return self.translator.__class__.__name__
+        return await identity()
 
     async def process(
         self,
@@ -102,7 +102,6 @@ class TranslationPipeline:
         source_url: str | None,
         on_progress: ProgressCallback,
         image_download_ms: float | None = None,
-        translation_mode: TranslationMode = "fast",
     ) -> TranslationResult:
         pipeline_started = perf_counter()
         decode_started = perf_counter()
@@ -115,7 +114,13 @@ class TranslationPipeline:
         await on_progress(JobStage.DETECTING, "Detecting manga text regions", 0.15, None)
         extraction = await self.extractor.extract(image)
         raw_regions = extraction.regions
-        text_blocks = self._group_vertical_text_blocks(raw_regions, image)
+        deduplicated_regions = self._deduplicate_overlapping_regions(raw_regions)
+        candidate_regions = [
+            region
+            for region in deduplicated_regions
+            if self._keep_refinement_candidate(region)
+        ]
+        text_blocks = self._group_vertical_text_blocks(candidate_regions, image)
         ordered = self._japanese_reading_order(text_blocks)
         refinement_timings = RefinementTimings()
         if self.block_refiner is not None:
@@ -142,6 +147,8 @@ class TranslationPipeline:
             0.45,
             {
                 "region_count": len(raw_regions),
+                "deduplicated_region_count": len(deduplicated_regions),
+                "refinement_candidate_count": len(candidate_regions),
                 "block_count": len(ordered),
                 "filtered_block_count": filtered_blocks,
                 "ocr_timings_ms": {
@@ -171,6 +178,10 @@ class TranslationPipeline:
                         "orientation": region.orientation,
                         "recognition_provider": region.recognition_provider,
                         "source_bbox": region.bbox.model_dump(),
+                        "source_segment_bboxes": [
+                            box.model_dump()
+                            for box in self._source_segment_bboxes(region)
+                        ],
                     }
                     for region in raw_regions
                 ],
@@ -198,12 +209,7 @@ class TranslationPipeline:
         source_text = [region.source_text for region in ordered]
 
         await on_progress(JobStage.TRANSLATING, "Translating with page context", 0.65, None)
-        translate_parameters = inspect.signature(self.translator.translate).parameters
-        translation = (
-            await self.translator.translate(source_text, translation_mode)
-            if "translation_mode" in translate_parameters
-            else await self.translator.translate(source_text)
-        )
+        translation = await self.translator.translate(source_text)
         if len(translation.texts) != len(ordered):
             raise ValueError("Translator returned a different number of regions.")
 
@@ -212,6 +218,7 @@ class TranslationPipeline:
                 id=f"region-{index + 1}",
                 source_bbox=region.bbox,
                 overlay_bbox=self._overlay_bbox(region),
+                source_segment_bboxes=list(self._source_segment_bboxes(region)),
                 source_text=region.source_text,
                 source_segments=list(
                     region.source_segments or (region.source_text,)
@@ -252,6 +259,9 @@ class TranslationPipeline:
             image_download_ms=image_download_ms,
             image_decode_ms=image_decode_ms,
             ocr_model_load_ms=extraction.timings.model_load_ms,
+            ocr_recognition_model=getattr(
+                self.extractor, "recognition_model", None
+            ),
             ocr_detection_ms=extraction.timings.detection_ms,
             ocr_detection_input_width=extraction.timings.detection_input_width,
             ocr_detection_input_height=extraction.timings.detection_input_height,
@@ -273,12 +283,12 @@ class TranslationPipeline:
             ollama_model_load_ms=translation.timings.model_load_ms,
             ollama_prompt_eval_ms=translation.timings.prompt_eval_ms,
             ollama_eval_ms=translation.timings.eval_ms,
-            translation_mode=translation.timings.mode,
             translation_model=translation.timings.model,
             translation_model_digest=translation.timings.model_digest,
             translation_prompt_tokens=translation.timings.prompt_tokens,
             translation_output_tokens=translation.timings.output_tokens,
             translation_tokens_per_second=translation.timings.tokens_per_second,
+            translation_repair_count=translation.timings.repair_count,
             bubble_detection_ms=(
                 raster_timings.bubble_detection_ms if self.renderer else None
             ),
@@ -294,7 +304,6 @@ class TranslationPipeline:
             image_width=image.width,
             image_height=image.height,
             source_url=source_url,
-            translation_mode=translation.timings.mode,
             translation_model=translation.timings.model,
             regions=result_regions,
             rendered_image_available=rendered_image is not None,
@@ -330,6 +339,79 @@ class TranslationPipeline:
             ):
                 return False
         return True
+
+    @classmethod
+    def _keep_refinement_candidate(cls, region: RecognizedRegion) -> bool:
+        """Discard isolated recognition noise before it can consume Manga OCR."""
+        compact = "".join(region.source_text.split())
+        if not compact:
+            return False
+        if region.detection_kind == "outlined":
+            return (
+                region.orientation == "vertical"
+                and region.bbox.width * region.bbox.height >= 0.003
+            )
+        if len(compact) < 2:
+            return False
+        if cls._JAPANESE_TEXT.search(compact):
+            return True
+        return len(compact) >= 2 and region.confidence >= 0.70
+
+    @classmethod
+    def _deduplicate_overlapping_regions(
+        cls,
+        regions: list[RecognizedRegion],
+    ) -> list[RecognizedRegion]:
+        """Keep the strongest of two readings of substantially the same pixels."""
+        retained: list[RecognizedRegion] = []
+        for candidate in sorted(regions, key=lambda item: item.confidence, reverse=True):
+            compact_candidate = "".join(candidate.source_text.split())
+            duplicate = False
+            for existing in retained:
+                overlap = cls._overlap_over_smaller_area(
+                    candidate.bbox, existing.bbox
+                )
+                if overlap < 0.72:
+                    continue
+                compact_existing = "".join(existing.source_text.split())
+                similarity = SequenceMatcher(
+                    None,
+                    compact_candidate,
+                    compact_existing,
+                ).ratio()
+                if (
+                    overlap >= 0.90
+                    or similarity >= 0.45
+                    or compact_candidate in compact_existing
+                    or compact_existing in compact_candidate
+                ):
+                    duplicate = True
+                    break
+            if not duplicate:
+                retained.append(candidate)
+        return sorted(retained, key=lambda item: (item.bbox.y, item.bbox.x))
+
+    @staticmethod
+    def _overlap_over_smaller_area(first: BoundingBox, second: BoundingBox) -> float:
+        left = max(first.x, second.x)
+        top = max(first.y, second.y)
+        right = min(first.x + first.width, second.x + second.width)
+        bottom = min(first.y + first.height, second.y + second.height)
+        intersection = max(0.0, right - left) * max(0.0, bottom - top)
+        smaller = min(first.width * first.height, second.width * second.height)
+        return intersection / smaller if smaller > 0 else 0.0
+
+    @staticmethod
+    def _source_segment_bboxes(
+        region: RecognizedRegion,
+    ) -> tuple[BoundingBox, ...]:
+        segment_count = len(region.source_segments or (region.source_text,))
+        boxes = list(region.source_segment_bboxes)
+        if not boxes:
+            boxes = [region.bbox] * segment_count
+        elif len(boxes) < segment_count:
+            boxes.extend([region.bbox] * (segment_count - len(boxes)))
+        return tuple(boxes[:segment_count])
 
     async def render_cached(
         self,
@@ -586,6 +668,11 @@ class TranslationPipeline:
             for region in ordered
             for segment in (region.source_segments or (region.source_text,))
         )
+        segment_bboxes = tuple(
+            segment_bbox
+            for region in ordered
+            for segment_bbox in cls._source_segment_bboxes(region)
+        )
         left = min(region.bbox.x for region in regions)
         top = min(region.bbox.y for region in regions)
         right = min(
@@ -610,8 +697,14 @@ class TranslationPipeline:
             ),
             source_text="\n".join(segments),
             source_segments=segments,
+            source_segment_bboxes=segment_bboxes,
             confidence=confidence,
             orientation="vertical",
+            detection_kind=(
+                "outlined"
+                if any(region.detection_kind == "outlined" for region in regions)
+                else "paddle"
+            ),
         )
 
     @classmethod
