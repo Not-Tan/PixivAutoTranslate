@@ -10,7 +10,7 @@ through a local Ollama server.
 ## What is included
 
 - `extension/`: a build-free Manifest V3 extension for Pixiv.
-- `backend/`: a local FastAPI service with protocol-v2 job snapshots and a
+- `backend/`: a local FastAPI service with protocol-v3 job snapshots and a
   backward-compatible Server-Sent Events diagnostic stream.
 - `docs/architecture.md`: component boundaries and the real-model integration
   points.
@@ -73,20 +73,18 @@ PIXIV_AT_OCR_PROVIDER=paddleocr
 PIXIV_AT_MODEL_CACHE_DIR=.models
 PIXIV_AT_OCR_DETECTION_MAX_SIDE=1920
 PIXIV_AT_OCR_RECOGNITION_BATCH_SIZE=8
+PIXIV_AT_OCR_RECOGNITION_MODEL=PP-OCRv5_server_rec
 PIXIV_AT_TRANSLATOR_PROVIDER=ollama
-PIXIV_AT_OLLAMA_FAST_MODEL=qwen2.5:1.5b-instruct-q4_K_M
-PIXIV_AT_OLLAMA_QUALITY_MODEL=translategemma:4b
+PIXIV_AT_OLLAMA_MODEL=translategemma:4b
 PIXIV_AT_OLLAMA_KEEP_ALIVE=30m
 PIXIV_AT_RESULT_CACHE_DIR=.cache/results
 PIXIV_AT_JOB_TIMEOUT_SECONDS=600
 PIXIV_AT_LOG_DIR=.cache/logs
 ```
 
-Install Ollama, pull the default 986 MB Fast model, and optionally pull the
-larger Quality model:
+Install Ollama and pull TranslateGemma, the sole translation model:
 
 ```powershell
-ollama pull qwen2.5:1.5b-instruct-q4_K_M
 ollama pull translategemma:4b
 ```
 
@@ -97,7 +95,8 @@ uvicorn pixiv_translate.app:app --app-dir src --reload --env-file .env
 ```
 
 The first PaddleOCR-enabled backend startup downloads the lightweight PP-OCRv5
-detection and recognition models into the ignored `.models` directory. Later
+detector and the more accurate `PP-OCRv5_server_rec` Japanese recognizer into
+the ignored `.models` directory. Later
 inference stays local. To validate OCR before setting up Ollama, leave
 `PIXIV_AT_TRANSLATOR_PROVIDER=mock`.
 
@@ -147,26 +146,36 @@ PIXIV_AT_TYPESETTING_FONT_PATH=C:\Windows\Fonts\arial.ttf
 PIXIV_AT_INPAINT_RADIUS=3
 ```
 
-The renderer searches around each OCR block for a light connected speech-bubble
-interior or the long dark borders of a narration panel. Variance, saturation,
-edge density, and boundary checks prevent textured artwork from becoming a false
-bubble. For free-floating outlined text, white glyph cores and their local
-black/purple strokes form a conservative mask. OpenCV Telea inpainting runs in a
-single isolated subprocess with a two-second deadline, keeping native OpenCV
-separate from PaddleOCR on Windows. An unsafe mask or worker failure retains the
-artwork and draws compact outlined English without an opaque rectangle. The
-free-floating typeset area is edge-anchored and capped at 18% of image area and
-58% of image height.
+The renderer cleans each original OCR column separately, even when several
+columns were translated as one contextual paragraph. Uniform bubble and panel
+interiors use a matched solid cover; gently varying backgrounds use a fitted
+per-channel gradient; safe outlined-glyph masks use bounded OpenCV Telea
+inpainting in an isolated subprocess; and uncertain texture falls back to the
+best locally matched opaque patch. Patches extend just past the glyphs and
+feather over 4–8 pixels, while their interior remains fully opaque so Japanese
+cannot show beneath the English. All source regions are cleaned before any
+English is drawn.
 
-### Fast and Quality translation
+Free-floating English is anchored near the original image edge and capped at
+5.5% of image width or about 1.15 times the detected Japanese glyph scale. Text
+color follows reconstructed luminance and receives a restrained contrasting
+outline only when needed.
 
-The popup defaults to **Fast**, which sends one page-level structured request to
-`qwen2.5:1.5b-instruct-q4_K_M` with a 2048-token context and per-region word
-budgets. Fast is prewarmed at startup with the same chat format and options used
-for inference. **Quality** uses `translategemma:4b` only when selected and follows
-TranslateGemma's required single-user Japanese-to-English template. Both paths
-validate every region ID before attaching any translation; malformed or missing
-IDs fail the job instead of shifting text into the wrong box.
+### Single quality translation
+
+Every job uses `translategemma:4b` with TranslateGemma's single-user
+Japanese-to-English prompt and numbered region markers. The prompt explicitly
+preserves every clause, intention, name, honorific, sound effect, and tone
+without summarizing. Output must contain each exact marker once, be nonempty and
+English-only, and meet a conservative source/output completeness check.
+Deficient regions are retried once; a second malformed, Japanese, tofu-box, or
+incomplete result fails clearly instead of being attached to the wrong box.
+
+The earlier Qwen Fast model is no longer used and may be removed:
+
+```powershell
+ollama rm qwen2.5:1.5b-instruct-q4_K_M
+```
 
 Completed jobs expose a PNG at `/v1/jobs/{id}/rendered`. The extension displays
 that PNG over the original Pixiv image, so **Show translations** still toggles the
@@ -208,7 +217,7 @@ any performance setting.
 
 ## Deterministic job completion
 
-Backend and extension `0.3.0` use job protocol `2`. The extension polls
+Backend and extension `0.4.0` use job protocol `3`. The extension polls
 the authoritative job snapshot immediately and every 750 milliseconds; each
 request is aborted after three seconds. Five consecutive request failures become
 an explicit backend-unreachable error. A cache hit may therefore be `completed`
@@ -238,12 +247,7 @@ python -m unittest discover backend/tests -v
 Run the build-free extension tests with Node.js:
 
 ```powershell
-node extension/test/job-watcher.test.js
-node extension/test/image-visibility.test.js
-node extension/test/raster-loader.test.js
-node extension/test/text-fit.test.js
-node extension/test/translation-mode.test.js
-node extension/test/popup-mode.test.js
+node --test extension/test/*.test.js
 ```
 
 ## Translation diagnostics
@@ -251,16 +255,18 @@ node extension/test/popup-mode.test.js
 Every completed real or mock job records cache status and millisecond timings for
 cache lookup, image download, image decoding, OCR model loading, detection,
 recognition, OCR overhead, Manga OCR model loading/inference,
-translation mode/model/digest, prompt/output token counts, generation throughput,
+translation model/digest, repair count, prompt/output token counts, generation throughput,
 Ollama model loading/prompt evaluation/generation, and the complete
 backend pipeline. Raster jobs additionally time bubble detection, mask creation,
 cleanup, typesetting, and PNG encoding. Diagnostics also expose the resized
 detector dimensions, number of detection passes, number of recognition crops,
 Manga OCR selected/refined/fallback counts, and the recognition provider used
 for each final block. The completed result retains each
-exact Paddle source segment, final recognized source string, confidence,
-orientation, paired translation, detected bubble box, cleanup mode, mask size,
-and fitted font size.
+exact Paddle source segment and segment bounding box, final recognized source
+string, confidence, orientation, paired translation, detected bubble box,
+adaptive cleanup mode (`solid_cover`, `gradient_cover`, `inpainted_cover`, or
+`fallback_cover`), reconstruction confidence, covered pixel/segment counts, and
+fitted font size.
 
 Tiny or weakly supported OCR boxes are discarded after refinement so detector
 noise and Manga OCR hallucinations are not translated into visible cleanup
