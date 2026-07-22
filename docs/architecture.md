@@ -10,10 +10,10 @@ Pixiv DOM
   -> serialized runner (content cache lookup; one active image)
   -> local staged pipeline on a cache miss
        resized detection -> original-resolution crop OCR
-       -> merge vertical lines into blocks
+       -> style-aware merge of vertical lines into blocks
        -> reading order -> selective full-block Manga OCR
-       -> translation -> container detection -> text mask
-       -> safe mask cleanup/cover -> fitted English typesetting -> PNG
+       -> Fast or Quality translation -> container detection -> text mask
+       -> bounded inpaint/outlined fallback -> fitted English typesetting -> PNG
   -> GET /v1/jobs/{id} (authoritative protocol-v2 polling snapshot)
   -> GET /v1/jobs/{id}/events (diagnostic/backward-compatible SSE)
   -> GET /v1/jobs/{id}/rendered (cleaned/typeset PNG)
@@ -30,12 +30,18 @@ contract useful to future canvas and editing interfaces.
 
 ## Contracts
 
-`POST /v1/jobs` returns `protocol_version: 2` plus status, events, and rendered
+`POST /v1/jobs?translation_mode=fast|quality` returns `protocol_version: 2` plus status, events, and rendered
 artifact URLs. The authoritative status response includes the current `stage`,
 `message`, `progress`, monotonically increasing `revision`, UTC `updated_at`, and
 either a terminal `result` or `error`. Every transition changes the revision.
 The extension polls immediately and at 750-millisecond intervals with a
 three-second request timeout; it does not use SSE for control flow.
+
+Pixiv can briefly render the base artwork before hydrating a hash-selected reader
+page. Auto-scans are therefore debounced, and image eligibility samples the
+browser's painted element stack. Only the top artwork image receives an overlay;
+covered base-page images remain hidden. Route-key changes destroy old overlays,
+cancel their polling, and invalidate per-element source ownership.
 
 Each completed job returns the original image dimensions and ordered regions:
 
@@ -44,6 +50,8 @@ Each completed job returns the original image dimensions and ordered regions:
   "image_width": 1200,
   "image_height": 1800,
   "source_url": "https://i.pximg.net/...",
+  "translation_mode": "fast",
+  "translation_model": "qwen2.5:1.5b-instruct-q4_K_M",
   "rendered_image_available": true,
   "regions": [
     {
@@ -71,6 +79,7 @@ Each completed job returns the original image dimensions and ordered regions:
     "ocr_detection_ms": 823.7,
     "ocr_detection_input_width": 1200,
     "ocr_detection_input_height": 1800,
+    "ocr_detection_passes": 1,
     "ocr_recognition_ms": 441.3,
     "ocr_recognition_crops": 5,
     "ocr_other_ms": 92.4,
@@ -86,6 +95,11 @@ Each completed job returns the original image dimensions and ordered regions:
     "ollama_model_load_ms": 2.1,
     "ollama_prompt_eval_ms": 124.6,
     "ollama_eval_ms": 7888.1,
+    "translation_mode": "fast",
+    "translation_model": "qwen2.5:1.5b-instruct-q4_K_M",
+    "translation_prompt_tokens": 184,
+    "translation_output_tokens": 71,
+    "translation_tokens_per_second": 19.4,
     "bubble_detection_ms": 18.4,
     "text_mask_ms": 6.2,
     "cleanup_ms": 24.1,
@@ -108,27 +122,39 @@ Before translation, connected vertical OCR regions are grouped into text blocks.
 Columns are ordered right-to-left, fragments within a column are ordered
 top-to-bottom, and the block receives the union of its member bounding boxes.
 `source_segments` preserves every original OCR string while `source_text` joins
-them with line breaks for a single contextual translation request.
+them with line breaks for a single contextual translation request. A bounded
+union width prevents transitive neighbor chains from merging unrelated columns
+across the image. HSV signatures measure dark and colored ink around white glyph
+cores. Side-by-side columns merge only when their signatures agree; stacked
+fragments additionally require a gap no greater than 2% of image height,
+confident signatures, and cosine similarity of at least `0.78`.
 
 When enabled, Manga OCR is a selective second recognition stage, not a second
 detector. PaddleOCR still detects and recognizes every line quickly; the pipeline
-first merges those lines into complete blocks, then sends only vertical blocks or
-blocks below the configured confidence threshold to Manga OCR. Manga OCR sees an
+first merges those lines into complete blocks, then selects only blocks below
+`0.55` Paddle confidence, below `0.75` Japanese density, or with substantial
+Latin/digit corruption. Vertical orientation alone is not evidence. Manga OCR sees an
 expanded original-resolution block crop in its natural orientation. Accepted
 output replaces `source_text`, sets `recognition_provider` to `mangaocr`, and
-keeps the Paddle strings in `source_segments` for diagnosis. Non-Japanese output,
-load failures, and inference failures retain the Paddle result. A consensus
-guard also retains a high-confidence Japanese Paddle reading when Manga OCR
-substantially disagrees with it.
+keeps the Paddle strings in `source_segments` for diagnosis. Replacement requires
+multiple Japanese characters, sufficient Japanese density, and credible Paddle
+confidence when Paddle itself found no Japanese. Low-evidence output, load
+failures, and inference failures retain the Paddle result. A consensus guard also
+retains a high-confidence Japanese Paddle reading when Manga OCR substantially
+disagrees with it. Tiny and low-confidence final blocks are filtered before they
+can trigger cleanup or translation.
 
 For raster output, cleanup first searches around `source_bbox`. Long, dark,
 parallel borders identify rectangular narration panels; thresholded light-region
 components identify conservative speech-bubble interiors. The chosen container
 becomes `bubble_bbox`. Local foreground/background contrast produces a glyph
 mask, morphological closing joins stroke fragments, and dilation covers
-anti-aliased edges. The renderer replaces only masked pixels with the detected
-container color. If a reliable container is not found, it uses `overlay_bbox`
-with an opaque rounded cover, avoiding destructive edits over detailed art.
+anti-aliased edges. Textured candidates are rejected using interior variance,
+saturation, edge density, and component boundaries. Without a container, the
+mask joins white glyph cores to their dark/colored outline and is sent to an
+isolated one-worker OpenCV Telea subprocess. Cleanup has a two-second deadline;
+unsafe or failed cleanup preserves the source pixels and uses `outlined_overlay`
+instead of an opaque cover. Successful cleanup uses `inpainted_outline`.
 
 The server typesetter normalizes translated whitespace, preserves complete
 words, and binary-searches for the largest TrueType font that fits the padded
@@ -137,13 +163,18 @@ fallback retains its independent browser-side fit algorithm and resize observer.
 
 The service worker measures CDN download time before submission. PaddleOCR's
 detector receives a Lanczos-resized copy capped at a 1920-pixel longest side.
+When a source produces at most twelve boxes, two overlapping left/right tile passes
+run at a 1600-pixel longest side. Their boxes are mapped back into full-image
+coordinates and deduplicated before recognition. Pages with ordinary detection
+density still use one pass.
 Detection polygons are normalized, mapped onto the original image, and cropped;
 only those full-resolution crops are batched through the recognizer. Detector and
 recognizer calls are timed independently, while resize, crop, postprocessing, and
 payload conversion are reported as `ocr_other_ms`.
 
 The application lifespan prewarms both Paddle OCR modules, the optional Manga
-OCR model, and sends Ollama an empty generate request. Translation and preload
+OCR model, and the Fast Ollama model with the same chat context/options used for
+inference. Quality remains unloaded until selected. Translation and preload
 requests include a configurable 30-minute `keep_alive`. Ollama's nanosecond
 duration fields are converted to milliseconds and reported alongside wall-clock
 translation time. The server logs a structured source/translation report, and
@@ -163,7 +194,9 @@ once. Successful results are persisted as versioned JSON plus a rendered PNG by
 a namespaced SHA-256 content hash and indexed by source URL in memory. Duplicate
 jobs that arrived while the first was running wait for it, then reuse both the
 cached result and its PNG without rerunning OCR, translation, cleanup, or
-typesetting.
+typesetting. Cache variants contain the selected mode and Ollama model digest;
+the namespace also contains an explicit pipeline revision so a backend update
+can ignore obsolete OCR/rendering results without deleting cache files.
 
 ## Implemented backend providers
 
@@ -174,15 +207,17 @@ models lazily:
 - `paddleocr` runs separate PP-OCRv5 mobile detector and recognizer modules through
   ONNX Runtime, converts boxes to normalized coordinates, and keeps inference off
   the async server loop.
-- Optional `mangaocr` refinement re-recognizes merged vertical or low-confidence
-  block crops, preserves Paddle text for diagnostics, and safely falls back on
-  missing/suspicious output.
+- Optional `mangaocr` refinement re-recognizes only low-confidence,
+  low-Japanese-density, or substantially corrupted block crops, preserves
+  Paddle text for diagnostics, and safely falls back on missing/suspicious
+  output.
 - `mock` translation returns a clearly marked placeholder.
-- `ollama` sends all ordered page regions together and validates structured JSON
-  before mapping translations back to boxes. Its URL is restricted to loopback.
-- Optional `cleanup` uses bounded NumPy/Pillow operations for container analysis,
-  contrast masks, background replacement, fitted TrueType typesetting, and PNG
-  encoding. It does not start OpenCV native workers alongside PaddleOCR.
+- Fast `ollama` sends all page regions to Qwen in one minimal structured request;
+  Quality uses TranslateGemma's single-user numbered-marker template. Both
+  validate exact IDs before mapping translations back to boxes.
+- Optional `cleanup` uses NumPy/Pillow for analysis and an isolated, bounded
+  OpenCV subprocess for Telea inpainting, never loading OpenCV into PaddleOCR's
+  process.
 
 `TextExtractor`, `BlockRefiner`, `Translator`, and the raster renderer remain
 separate boundaries, so another detector, manga recognizer, language-model
