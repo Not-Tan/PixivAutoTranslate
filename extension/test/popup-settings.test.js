@@ -36,7 +36,7 @@ let persisted = null;
 let removed = null;
 global.chrome = {
   runtime: {
-    getManifest: () => ({ version: "0.4.0" }),
+    getManifest: () => ({ version: "0.4.1" }),
   },
   tabs: {
     query: async () => [],
@@ -65,7 +65,7 @@ require("../popup.js");
 (async () => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(removed, "translationMode");
-  assert.match(fields["#version"].textContent, /0\.4\.0.*protocol 3/);
+  assert.match(fields["#version"].textContent, /0\.4\.1.*protocol 3/);
 
   fields["#autoTranslate"].checked = false;
   fields["#autoTranslate"].dispatch("change");
