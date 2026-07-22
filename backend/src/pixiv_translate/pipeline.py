@@ -14,6 +14,7 @@ from .models import (
     TranslationResult,
 )
 from .ocr import MockTextExtractor, RecognizedRegion, TextExtractor
+from .refiners import BlockRefiner, RefinementTimings
 from .translators import MockTranslator, Translator
 
 
@@ -28,17 +29,20 @@ class TranslationPipeline:
         self,
         extractor: TextExtractor | None = None,
         translator: Translator | None = None,
+        block_refiner: BlockRefiner | None = None,
     ) -> None:
         self.extractor = extractor or MockTextExtractor()
         self.translator = translator or MockTranslator()
+        self.block_refiner = block_refiner
 
     async def prewarm(self) -> dict[str, str]:
         """Load provider models before the first artwork request."""
         status: dict[str, str] = {}
-        for name, provider in (
-            ("ocr", self.extractor),
-            ("translator", self.translator),
-        ):
+        providers = [("ocr", self.extractor)]
+        if self.block_refiner is not None:
+            providers.append(("manga_ocr", self.block_refiner))
+        providers.append(("translator", self.translator))
+        for name, provider in providers:
             prewarm = getattr(provider, "prewarm", None)
             if prewarm is None:
                 status[name] = "not-supported"
@@ -71,12 +75,24 @@ class TranslationPipeline:
         raw_regions = extraction.regions
         text_blocks = self._group_vertical_text_blocks(raw_regions)
         ordered = self._japanese_reading_order(text_blocks)
+        refinement_timings = RefinementTimings()
+        if self.block_refiner is not None:
+            await on_progress(
+                JobStage.RECOGNIZING,
+                "Refining vertical and low-confidence text blocks with Manga OCR",
+                0.35,
+                None,
+            )
+            refinement = await self.block_refiner.refine(image, ordered)
+            ordered = refinement.regions
+            refinement_timings = refinement.timings
 
         await on_progress(
             JobStage.RECOGNIZING,
             (
                 f"Recognized {len(raw_regions)} OCR region(s) into "
-                f"{len(ordered)} text block(s)"
+                f"{len(ordered)} text block(s); Manga OCR refined "
+                f"{refinement_timings.refined_blocks}"
             ),
             0.45,
             {
@@ -91,12 +107,22 @@ class TranslationPipeline:
                     "recognition_crops": extraction.timings.recognition_crops,
                     "other": extraction.timings.other_ms,
                     "total": extraction.timings.total_ms,
+                    "manga_ocr_model_load": refinement_timings.model_load_ms,
+                    "manga_ocr_inference": refinement_timings.inference_ms,
+                    "manga_ocr_total": refinement_timings.total_ms,
+                },
+                "manga_ocr": {
+                    "selected_blocks": refinement_timings.selected_blocks,
+                    "refined_blocks": refinement_timings.refined_blocks,
+                    "fallback_blocks": refinement_timings.fallback_blocks,
+                    "error": refinement_timings.error,
                 },
                 "recognized_text": [
                     {
                         "text": region.source_text,
                         "confidence": region.confidence,
                         "orientation": region.orientation,
+                        "recognition_provider": region.recognition_provider,
                         "source_bbox": region.bbox.model_dump(),
                     }
                     for region in raw_regions
@@ -107,8 +133,14 @@ class TranslationPipeline:
                         "segments": list(
                             region.source_segments or (region.source_text,)
                         ),
+                        "paddle_text": (
+                            "\n".join(region.source_segments)
+                            if region.recognition_provider == "mangaocr"
+                            else region.source_text
+                        ),
                         "confidence": region.confidence,
                         "orientation": region.orientation,
+                        "recognition_provider": region.recognition_provider,
                         "source_bbox": region.bbox.model_dump(),
                         "overlay_bbox": self._overlay_bbox(region).model_dump(),
                     }
@@ -142,6 +174,7 @@ class TranslationPipeline:
                 translated_text=translated,
                 confidence=region.confidence,
                 orientation=region.orientation,
+                recognition_provider=region.recognition_provider,
             )
             for index, (region, translated) in enumerate(
                 zip(ordered, translation.texts, strict=True)
@@ -158,6 +191,13 @@ class TranslationPipeline:
             ocr_recognition_crops=extraction.timings.recognition_crops,
             ocr_other_ms=extraction.timings.other_ms,
             ocr_total_ms=extraction.timings.total_ms,
+            manga_ocr_model_load_ms=refinement_timings.model_load_ms,
+            manga_ocr_inference_ms=refinement_timings.inference_ms,
+            manga_ocr_total_ms=refinement_timings.total_ms,
+            manga_ocr_selected_blocks=refinement_timings.selected_blocks,
+            manga_ocr_refined_blocks=refinement_timings.refined_blocks,
+            manga_ocr_fallback_blocks=refinement_timings.fallback_blocks,
+            manga_ocr_error=refinement_timings.error,
             translation_total_ms=translation.timings.total_ms,
             ollama_total_ms=translation.timings.ollama_total_ms,
             ollama_model_load_ms=translation.timings.model_load_ms,
