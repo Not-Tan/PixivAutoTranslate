@@ -22,6 +22,8 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.inpaint_radius, 3)
         self.assertEqual(settings.ollama_keep_alive, "30m")
         self.assertEqual(settings.result_cache_dir, ".cache/results")
+        self.assertEqual(settings.log_dir, ".cache/logs")
+        self.assertEqual(settings.job_timeout_seconds, 600)
 
     def test_ollama_requires_model_name(self) -> None:
         with patch.dict(
