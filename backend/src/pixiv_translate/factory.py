@@ -2,6 +2,7 @@ from .config import Settings
 from .ocr import MockTextExtractor, PaddleOcrExtractor
 from .pipeline import TranslationPipeline
 from .refiners import MangaOcrRefiner
+from .rendering import RasterRenderer
 from .translators import MockTranslator, OllamaTranslator
 
 
@@ -37,8 +38,16 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
     else:
         translator = MockTranslator()
 
+    renderer = None
+    if settings.raster_rendering_enabled:
+        renderer = RasterRenderer(
+            font_path=settings.typesetting_font_path,
+            inpaint_radius=settings.inpaint_radius,
+        )
+
     return TranslationPipeline(
         extractor=extractor,
         translator=translator,
         block_refiner=block_refiner,
+        renderer=renderer,
     )
