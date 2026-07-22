@@ -18,7 +18,6 @@ from .jobs import JobStore
 from .models import JobAccepted, JobSnapshot, JobStage
 from .protocol import BACKEND_VERSION, CACHE_PIPELINE_REVISION, PROTOCOL_VERSION
 from .runner import RunOutcome, TranslationRunner
-from .translators import TranslationMode
 
 
 settings = Settings.from_env()
@@ -37,6 +36,7 @@ cache_namespace = json.dumps(
     {
         "pipeline_revision": CACHE_PIPELINE_REVISION,
         "ocr_provider": settings.ocr_provider,
+        "ocr_recognition_model": settings.ocr_recognition_model,
         "ocr_detection_max_side": settings.ocr_detection_max_side,
         "manga_ocr_enabled": settings.manga_ocr_enabled,
         "manga_ocr_model": settings.manga_ocr_model,
@@ -47,8 +47,7 @@ cache_namespace = json.dumps(
         "inpaint_radius": settings.inpaint_radius,
         "translator_provider": settings.translator_provider,
         "target_language": settings.target_language,
-        "ollama_fast_model": settings.ollama_fast_model,
-        "ollama_quality_model": settings.ollama_quality_model,
+        "ollama_model": settings.ollama_model,
     },
     sort_keys=True,
 )
@@ -85,15 +84,12 @@ async def health() -> dict[str, object]:
         "version": BACKEND_VERSION,
         "protocol_version": PROTOCOL_VERSION,
         "ocr_provider": settings.ocr_provider,
+        "ocr_recognition_model": settings.ocr_recognition_model,
         "translator_provider": settings.translator_provider,
+        "translation_model": settings.ollama_model,
         "raster_rendering_enabled": settings.raster_rendering_enabled,
         "prewarm": prewarm_status,
         "processing_limit": 1,
-        "translation_modes": {
-            "default": "fast",
-            "fast_model": settings.ollama_fast_model,
-            "quality_model": settings.ollama_quality_model,
-        },
     }
 
 
@@ -102,8 +98,16 @@ async def create_job(
     request: Request,
     source_url: str | None = Query(default=None, max_length=4096),
     download_ms: float | None = Query(default=None, ge=0, le=600_000),
-    translation_mode: TranslationMode = Query(default="fast"),
+    translation_mode: str | None = Query(default=None),
 ) -> JobAccepted:
+    if translation_mode is not None and translation_mode.lower() != "quality":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Fast mode was removed in Pixiv AutoTranslate 0.4.0. Restart the "
+                "backend, reload extension 0.4.0, and fully refresh every Pixiv tab."
+            ),
+        )
     content_type = request.headers.get("content-type", "")
     if not (content_type.startswith("image/") or content_type == "application/octet-stream"):
         raise HTTPException(status_code=415, detail="Request body must contain image bytes.")
@@ -127,7 +131,7 @@ async def create_job(
     )
     _track_task(
         asyncio.create_task(
-            _run_job(job.id, image_bytes, source_url, download_ms, translation_mode)
+            _run_job(job.id, image_bytes, source_url, download_ms)
         )
     )
     return JobAccepted(
@@ -198,7 +202,6 @@ async def _run_job(
     image_bytes: bytes,
     source_url: str | None,
     download_ms: float | None,
-    translation_mode: TranslationMode = "fast",
 ) -> None:
     async def progress(stage: JobStage, message: str, value: float, payload: dict | None) -> None:
         event = store.add_event(job_id, stage, message, value, payload)
@@ -226,7 +229,6 @@ async def _run_job(
                 source_url,
                 progress,
                 image_download_ms=download_ms,
-                translation_mode=translation_mode,
             )
         )
         _track_task(processing_task)
@@ -359,12 +361,14 @@ def _write_diagnostics(job_id: str, outcome: RunOutcome) -> None:
             "content_hash": outcome.content_hash,
             "cache_status": "hit" if outcome.cache_hit else "miss",
             "timings_ms": result.diagnostics.model_dump(exclude_none=True),
-            "translation_mode": result.translation_mode,
             "translation_model": result.translation_model,
             "regions": [
                 {
                     "id": region.id,
                     "source_bbox": region.source_bbox.model_dump(),
+                    "source_segment_bboxes": [
+                        box.model_dump() for box in region.source_segment_bboxes
+                    ],
                     "overlay_bbox": region.overlay_bbox.model_dump(),
                     "source_text": region.source_text,
                     "source_segments": region.source_segments,
@@ -378,7 +382,9 @@ def _write_diagnostics(job_id: str, outcome: RunOutcome) -> None:
                         else None
                     ),
                     "cleanup_mode": region.cleanup_mode,
-                    "text_mask_pixels": region.text_mask_pixels,
+                    "cover_confidence": region.cover_confidence,
+                    "covered_pixels": region.covered_pixels,
+                    "covered_segment_count": region.covered_segment_count,
                     "typeset_font_size": region.typeset_font_size,
                 }
                 for region in result.regions
