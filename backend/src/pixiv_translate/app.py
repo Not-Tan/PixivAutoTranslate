@@ -24,12 +24,20 @@ store = JobStore()
 pipeline = build_pipeline(settings)
 diagnostics_logger = logging.getLogger("uvicorn.error")
 active_tasks: set[asyncio.Task] = set()
-prewarm_status: dict[str, str] = {"ocr": "pending", "translator": "pending"}
+prewarm_status: dict[str, str] = {
+    "ocr": "pending",
+    "manga_ocr": "pending" if settings.manga_ocr_enabled else "disabled",
+    "translator": "pending",
+}
 
 cache_namespace = json.dumps(
     {
         "ocr_provider": settings.ocr_provider,
         "ocr_detection_max_side": settings.ocr_detection_max_side,
+        "manga_ocr_enabled": settings.manga_ocr_enabled,
+        "manga_ocr_model": settings.manga_ocr_model,
+        "manga_ocr_confidence_threshold": settings.manga_ocr_confidence_threshold,
+        "manga_ocr_padding_ratio": settings.manga_ocr_padding_ratio,
         "translator_provider": settings.translator_provider,
         "target_language": settings.target_language,
         "ollama_model": settings.ollama_model,
@@ -190,6 +198,7 @@ async def _run_job(
                             "translated_text": region.translated_text,
                             "confidence": round(region.confidence, 4),
                             "orientation": region.orientation,
+                            "recognition_provider": region.recognition_provider,
                         }
                         for region in result.regions
                     ],
