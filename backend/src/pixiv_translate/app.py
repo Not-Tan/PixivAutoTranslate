@@ -24,6 +24,7 @@ settings = Settings.from_env()
 MAX_IMAGE_BYTES = settings.max_image_mb * 1024 * 1024
 store = JobStore()
 pipeline = build_pipeline(settings)
+glossary = getattr(pipeline, "glossary", None)
 diagnostics_logger = configure_job_logger(settings.log_dir)
 active_tasks: set[asyncio.Task] = set()
 prewarm_status: dict[str, str] = {
@@ -42,6 +43,8 @@ cache_namespace = json.dumps(
         "manga_ocr_model": settings.manga_ocr_model,
         "manga_ocr_confidence_threshold": settings.manga_ocr_confidence_threshold,
         "manga_ocr_padding_ratio": settings.manga_ocr_padding_ratio,
+        "manga_ocr_max_blocks_per_page": settings.manga_ocr_max_blocks_per_page,
+        "glossary_digest": getattr(glossary, "digest", None),
         "raster_rendering_enabled": settings.raster_rendering_enabled,
         "typesetting_font_path": settings.typesetting_font_path,
         "inpaint_radius": settings.inpaint_radius,
@@ -87,6 +90,9 @@ async def health() -> dict[str, object]:
         "ocr_recognition_model": settings.ocr_recognition_model,
         "translator_provider": settings.translator_provider,
         "translation_model": settings.ollama_model,
+        "glossary_path": settings.glossary_path,
+        "glossary_terms": len(getattr(glossary, "entries", ())),
+        "glossary_digest": getattr(glossary, "digest", None),
         "raster_rendering_enabled": settings.raster_rendering_enabled,
         "prewarm": prewarm_status,
         "processing_limit": 1,
@@ -104,8 +110,8 @@ async def create_job(
         raise HTTPException(
             status_code=409,
             detail=(
-                "Fast mode was removed in Pixiv AutoTranslate 0.4.0. Restart the "
-                "backend, reload extension 0.4.0, and fully refresh every Pixiv tab."
+                "Fast mode was removed in Pixiv AutoTranslate 0.4.1. Restart the "
+                "backend, reload extension 0.4.1, and fully refresh every Pixiv tab."
             ),
         )
     content_type = request.headers.get("content-type", "")
