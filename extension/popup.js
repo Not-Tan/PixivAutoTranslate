@@ -2,18 +2,16 @@ const DEFAULT_SETTINGS = {
   backendUrl: "http://127.0.0.1:8000",
   autoTranslate: false,
   showTranslations: true,
-  translationMode: "fast",
 };
 
 const fields = {
   backendUrl: document.querySelector("#backendUrl"),
   autoTranslate: document.querySelector("#autoTranslate"),
   showTranslations: document.querySelector("#showTranslations"),
-  translationMode: document.querySelector("#translationMode"),
 };
 const status = document.querySelector("#status");
 document.querySelector("#version").textContent =
-  `Version ${chrome.runtime.getManifest().version} | protocol 2`;
+  `Version ${chrome.runtime.getManifest().version} | protocol 3`;
 
 async function activeTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -31,9 +29,6 @@ async function save() {
     backendUrl: fields.backendUrl.value.trim().replace(/\/$/, ""),
     autoTranslate: fields.autoTranslate.checked,
     showTranslations: fields.showTranslations.checked,
-    translationMode: globalThis.PixivAutoTranslateMode.normalize(
-      fields.translationMode.value
-    ),
   };
   await chrome.storage.local.set(next);
   await notifyContent(next);
@@ -61,7 +56,5 @@ void chrome.storage.local.get(DEFAULT_SETTINGS).then((saved) => {
   fields.backendUrl.value = saved.backendUrl;
   fields.autoTranslate.checked = saved.autoTranslate;
   fields.showTranslations.checked = saved.showTranslations;
-  fields.translationMode.value = globalThis.PixivAutoTranslateMode.normalize(
-    saved.translationMode
-  );
+  void chrome.storage.local.remove?.("translationMode");
 });
