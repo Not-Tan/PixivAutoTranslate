@@ -3,6 +3,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   autoTranslate: false,
   showTranslations: true,
 });
+const PROTOCOL_VERSION = 2;
+const PROTOCOL_MISMATCH_MESSAGE =
+  "Extension/backend protocol mismatch. Restart the backend, reload extension 0.2.0, and fully refresh this Pixiv tab.";
 
 chrome.runtime.onInstalled.addListener(async () => {
   const current = await chrome.storage.local.get(DEFAULT_SETTINGS);
@@ -58,7 +61,11 @@ async function submitImage(imageUrl) {
     throw new Error(`Backend rejected the image (${jobResponse.status}): ${detail}`);
   }
 
-  return jobResponse.json();
+  const job = await jobResponse.json();
+  if (Number(job?.protocol_version) !== PROTOCOL_VERSION) {
+    throw new Error(PROTOCOL_MISMATCH_MESSAGE);
+  }
+  return job;
 }
 
 function normalizeBackendUrl(value) {
