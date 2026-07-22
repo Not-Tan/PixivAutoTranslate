@@ -1,4 +1,5 @@
 from .config import Settings
+from .glossary import TranslationGlossary
 from .ocr import MockTextExtractor, PaddleOcrExtractor
 from .pipeline import TranslationPipeline
 from .refiners import MangaOcrRefiner
@@ -7,6 +8,7 @@ from .translators import MockTranslator, OllamaTranslator
 
 
 def build_pipeline(settings: Settings) -> TranslationPipeline:
+    glossary = TranslationGlossary.from_json_file(settings.glossary_path)
     if settings.ocr_provider == "paddleocr":
         extractor = PaddleOcrExtractor(
             device=settings.ocr_device,
@@ -26,6 +28,8 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
             padding_ratio=settings.manga_ocr_padding_ratio,
             force_cpu=settings.manga_ocr_force_cpu,
             model_cache_dir=settings.model_cache_dir,
+            max_blocks_per_page=settings.manga_ocr_max_blocks_per_page,
+            glossary=glossary,
         )
 
     if settings.translator_provider == "ollama":
@@ -35,6 +39,7 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
             base_url=settings.ollama_url,
             timeout_seconds=settings.ollama_timeout_seconds,
             keep_alive=settings.ollama_keep_alive,
+            glossary=glossary,
         )
     else:
         translator = MockTranslator()
@@ -46,9 +51,11 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
             inpaint_radius=settings.inpaint_radius,
         )
 
-    return TranslationPipeline(
+    pipeline = TranslationPipeline(
         extractor=extractor,
         translator=translator,
         block_refiner=block_refiner,
         renderer=renderer,
+        glossary=glossary,
     )
+    return pipeline
