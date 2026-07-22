@@ -29,7 +29,8 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
 
     if settings.translator_provider == "ollama":
         translator = OllamaTranslator(
-            model=settings.ollama_model,
+            fast_model=settings.ollama_fast_model,
+            quality_model=settings.ollama_quality_model,
             target_language=settings.target_language,
             base_url=settings.ollama_url,
             timeout_seconds=settings.ollama_timeout_seconds,
