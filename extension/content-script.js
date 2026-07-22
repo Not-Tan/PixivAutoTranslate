@@ -4,10 +4,12 @@ const DEFAULT_SETTINGS = Object.freeze({
   showTranslations: true,
 });
 
-const processedSources = new Set();
 const controllers = new Map();
+const AUTO_SCAN_DEBOUNCE_MS = 350;
+let processedImages = new WeakMap();
 let settings = { ...DEFAULT_SETTINGS };
-let scanScheduled = false;
+let scanTimer = null;
+let activeRoute = globalThis.PixivAutoTranslateVisibility.routeKey();
 
 class ImageOverlay {
   constructor(image) {
@@ -15,6 +17,7 @@ class ImageOverlay {
     this.rasterObjectUrl = null;
     this.jobWatcher = null;
     this.jobToken = 0;
+    this.route = activeRoute;
     this.host = document.createElement("div");
     this.host.dataset.pixivAutoTranslate = "overlay";
     this.shadow = this.host.attachShadow({ mode: "closed" });
@@ -63,12 +66,16 @@ class ImageOverlay {
       return;
     }
     const rect = this.image.getBoundingClientRect();
+    const exposed = globalThis.PixivAutoTranslateVisibility.isImageExposed(
+      this.image,
+      rect
+    );
     Object.assign(this.host.style, {
       left: `${rect.left}px`,
       top: `${rect.top}px`,
       width: `${rect.width}px`,
       height: `${rect.height}px`,
-      display: settings.showTranslations && rect.width > 0 && rect.height > 0 ? "block" : "none",
+      display: settings.showTranslations && exposed ? "block" : "none",
     });
   }
 
@@ -171,7 +178,11 @@ class ImageOverlay {
   }
 
   isCurrentJob(jobToken) {
-    return this.jobToken === jobToken && this.host.isConnected;
+    return (
+      this.jobToken === jobToken &&
+      this.host.isConnected &&
+      this.route === activeRoute
+    );
   }
 
   fitRegions() {
@@ -203,11 +214,14 @@ class ImageOverlay {
 
 async function translateImage(image, force = false) {
   const imageUrl = image.currentSrc || image.src;
-  if (!isCandidate(image, imageUrl) || (!force && processedSources.has(imageUrl))) {
+  if (
+    !isCandidate(image, imageUrl) ||
+    (!force && processedImages.get(image) === imageUrl)
+  ) {
     return;
   }
 
-  processedSources.add(imageUrl);
+  processedImages.set(image, imageUrl);
   const overlay = controllers.get(image) || new ImageOverlay(image);
   controllers.set(image, overlay);
   overlay.status.classList.remove("hidden");
@@ -326,21 +340,33 @@ function isCandidate(image, imageUrl) {
 function scanVisible(force = false) {
   for (const image of document.images) {
     const rect = image.getBoundingClientRect();
-    const visible = rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth;
+    const visible = globalThis.PixivAutoTranslateVisibility.isImageExposed(
+      image,
+      rect
+    );
     if (visible) void translateImage(image, force);
   }
 }
 
 function scheduleScan() {
-  if (scanScheduled) return;
-  scanScheduled = true;
-  requestAnimationFrame(() => {
-    scanScheduled = false;
+  if (scanTimer !== null) clearTimeout(scanTimer);
+  scanTimer = setTimeout(() => {
+    scanTimer = null;
     if (settings.autoTranslate) scanVisible();
-  });
+  }, AUTO_SCAN_DEBOUNCE_MS);
+}
+
+function reconcileRoute() {
+  const nextRoute = globalThis.PixivAutoTranslateVisibility.routeKey();
+  if (nextRoute === activeRoute) return;
+  activeRoute = nextRoute;
+  processedImages = new WeakMap();
+  for (const overlay of [...controllers.values()]) overlay.destroy();
+  scheduleScan();
 }
 
 function updateOverlayPositions() {
+  reconcileRoute();
   for (const overlay of controllers.values()) overlay.updatePosition();
   requestAnimationFrame(updateOverlayPositions);
 }

@@ -5,7 +5,7 @@ const DEFAULT_SETTINGS = Object.freeze({
 });
 const PROTOCOL_VERSION = 2;
 const PROTOCOL_MISMATCH_MESSAGE =
-  "Extension/backend protocol mismatch. Restart the backend, reload extension 0.2.0, and fully refresh this Pixiv tab.";
+  "Extension/backend protocol mismatch. Restart the backend, reload extension 0.2.1, and fully refresh this Pixiv tab.";
 
 chrome.runtime.onInstalled.addListener(async () => {
   const current = await chrome.storage.local.get(DEFAULT_SETTINGS);
