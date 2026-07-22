@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
+from time import perf_counter
 from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -10,13 +12,34 @@ from urllib.request import Request, urlopen
 from pydantic import BaseModel
 
 
+@dataclass(frozen=True)
+class TranslationTimings:
+    total_ms: float = 0.0
+    ollama_total_ms: float | None = None
+    model_load_ms: float | None = None
+    prompt_eval_ms: float | None = None
+    eval_ms: float | None = None
+
+
+@dataclass(frozen=True)
+class TranslationOutput:
+    texts: list[str]
+    timings: TranslationTimings
+
+
 class Translator(Protocol):
-    async def translate(self, ordered_text: list[str]) -> list[str]: ...
+    async def translate(self, ordered_text: list[str]) -> TranslationOutput: ...
 
 
 class MockTranslator:
-    async def translate(self, ordered_text: list[str]) -> list[str]:
-        return ["Demo translation - configure Ollama for real output" for _ in ordered_text]
+    async def translate(self, ordered_text: list[str]) -> TranslationOutput:
+        return TranslationOutput(
+            texts=[
+                "Demo translation - configure Ollama for real output"
+                for _ in ordered_text
+            ],
+            timings=TranslationTimings(),
+        )
 
 
 class TranslationItem(BaseModel):
@@ -48,9 +71,10 @@ class OllamaTranslator:
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
 
-    async def translate(self, ordered_text: list[str]) -> list[str]:
+    async def translate(self, ordered_text: list[str]) -> TranslationOutput:
         if not ordered_text:
-            return []
+            return TranslationOutput(texts=[], timings=TranslationTimings())
+        started = perf_counter()
         response = await asyncio.to_thread(self._request, ordered_text)
         try:
             content = response["message"]["content"]
@@ -66,7 +90,30 @@ class OllamaTranslator:
             or any(not text for text in by_id.values())
         ):
             raise RuntimeError("Ollama did not return exactly one translation for every region.")
-        return [by_id[index] for index in range(len(ordered_text))]
+        return TranslationOutput(
+            texts=[by_id[index] for index in range(len(ordered_text))],
+            timings=TranslationTimings(
+                total_ms=(perf_counter() - started) * 1000,
+                ollama_total_ms=self._nanoseconds_to_milliseconds(
+                    response.get("total_duration")
+                ),
+                model_load_ms=self._nanoseconds_to_milliseconds(
+                    response.get("load_duration")
+                ),
+                prompt_eval_ms=self._nanoseconds_to_milliseconds(
+                    response.get("prompt_eval_duration")
+                ),
+                eval_ms=self._nanoseconds_to_milliseconds(
+                    response.get("eval_duration")
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _nanoseconds_to_milliseconds(value) -> float | None:
+        if not isinstance(value, (int, float)) or value < 0:
+            return None
+        return value / 1_000_000
 
     def _request(self, ordered_text: list[str]) -> dict:
         source = [{"id": index, "text": text} for index, text in enumerate(ordered_text)]
