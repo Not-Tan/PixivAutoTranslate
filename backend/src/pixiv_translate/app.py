@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from .cache import ResultCache
 from .config import Settings
@@ -38,6 +38,9 @@ cache_namespace = json.dumps(
         "manga_ocr_model": settings.manga_ocr_model,
         "manga_ocr_confidence_threshold": settings.manga_ocr_confidence_threshold,
         "manga_ocr_padding_ratio": settings.manga_ocr_padding_ratio,
+        "raster_rendering_enabled": settings.raster_rendering_enabled,
+        "typesetting_font_path": settings.typesetting_font_path,
+        "inpaint_radius": settings.inpaint_radius,
         "translator_provider": settings.translator_provider,
         "target_language": settings.target_language,
         "ollama_model": settings.ollama_model,
@@ -78,6 +81,7 @@ async def health() -> dict[str, object]:
         "status": "ok",
         "ocr_provider": settings.ocr_provider,
         "translator_provider": settings.translator_provider,
+        "raster_rendering_enabled": settings.raster_rendering_enabled,
         "prewarm": prewarm_status,
         "processing_limit": 1,
     }
@@ -109,6 +113,7 @@ async def create_job(
         id=job.id,
         status_url=f"/v1/jobs/{job.id}",
         events_url=f"/v1/jobs/{job.id}/events",
+        rendered_url=f"/v1/jobs/{job.id}/rendered",
     )
 
 
@@ -118,6 +123,23 @@ async def get_job(job_id: str) -> JobSnapshot:
     if snapshot is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     return snapshot
+
+
+@app.get("/v1/jobs/{job_id}/rendered")
+async def get_rendered_image(job_id: str) -> Response:
+    job = store.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if job.rendered_image is None:
+        raise HTTPException(
+            status_code=409,
+            detail="The rendered translation is not available yet.",
+        )
+    return Response(
+        content=job.rendered_image,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/v1/jobs/{job_id}/events")
@@ -179,6 +201,7 @@ async def _run_job(
         if job is None:
             return
         job.result = result
+        job.rendered_image = outcome.rendered_image_bytes
         diagnostics_logger.info(
             "PIXIV_AT_DIAGNOSTICS %s",
             json.dumps(
@@ -199,6 +222,14 @@ async def _run_job(
                             "confidence": round(region.confidence, 4),
                             "orientation": region.orientation,
                             "recognition_provider": region.recognition_provider,
+                            "bubble_bbox": (
+                                region.bubble_bbox.model_dump()
+                                if region.bubble_bbox is not None
+                                else None
+                            ),
+                            "cleanup_mode": region.cleanup_mode,
+                            "text_mask_pixels": region.text_mask_pixels,
+                            "typeset_font_size": region.typeset_font_size,
                         }
                         for region in result.regions
                     ],
@@ -210,7 +241,11 @@ async def _run_job(
             job_id,
             JobStage.COMPLETED,
             (
-                "Cached translation overlay is ready"
+                "Cached rendered translation is ready"
+                if outcome.cache_hit and result.rendered_image_available
+                else "Rendered translation is ready"
+                if result.rendered_image_available
+                else "Cached translation overlay is ready"
                 if outcome.cache_hit
                 else "Translation overlay is ready"
             ),
