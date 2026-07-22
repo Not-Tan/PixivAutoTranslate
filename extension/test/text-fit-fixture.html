@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Pixiv AutoTranslate text fitting fixture</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: "Segoe UI", system-ui, sans-serif;
+        background: #eef2f7;
+        color: #111827;
+      }
+      body { margin: 0; padding: 28px; }
+      h1 { margin: 0 0 8px; font-size: 24px; }
+      .intro { margin: 0 0 24px; color: #4b5563; }
+      .cases {
+        display: flex; flex-wrap: wrap; align-items: flex-start; gap: 28px;
+      }
+      .case { margin: 0; }
+      .case figcaption { margin-bottom: 8px; font-size: 13px; font-weight: 700; }
+      .region {
+        display: flex; align-items: center; justify-content: center;
+        box-sizing: border-box; overflow: hidden;
+        padding: clamp(6px, 2.4%, 14px); border-radius: 6px;
+        background: rgba(255, 255, 255, .92); color: #111827;
+        font-family: "Segoe UI", system-ui, sans-serif; font-weight: 700;
+        text-shadow: 0 1px 0 white; box-shadow: 0 0 0 1px rgba(17, 24, 39, .16);
+      }
+      .region.paragraph { text-align: left; }
+      .region-text {
+        display: block; box-sizing: border-box; width: 100%; max-width: 100%;
+        margin: 0; white-space: normal; text-wrap: wrap;
+        overflow-wrap: normal; word-break: normal; hyphens: none;
+        font-size: 8px; line-height: 1.2;
+      }
+      #wide { width: 360px; height: 180px; }
+      #vertical { width: 220px; height: 340px; }
+      #title { width: 110px; height: 90px; text-align: center; }
+      #long-token { width: 92px; height: 120px; }
+      #results {
+        margin-top: 28px; padding: 12px 14px; border-radius: 6px;
+        background: white; white-space: pre-wrap; font: 13px/1.5 Consolas, monospace;
+      }
+      body[data-test-status="passed"] #results { border-left: 5px solid #16a34a; }
+      body[data-test-status="failed"] #results { border-left: 5px solid #dc2626; }
+    </style>
+  </head>
+  <body>
+    <h1>Text fitting fixture</h1>
+    <p class="intro">Each box uses the same fitter and typography as the Pixiv overlay.</p>
+    <main class="cases">
+      <figure class="case">
+        <figcaption>Wide paragraph</figcaption>
+        <div class="region paragraph" id="wide"><span class="region-text">A rare half-elf spirit mage may be able to reach the pinnacle of the Lugunican kingdom. The candidate carries both an unusual lineage and remarkable magical potential.</span></div>
+      </figure>
+      <figure class="case">
+        <figcaption>Expanded vertical-source block</figcaption>
+        <div class="region paragraph" id="vertical"><span class="region-text">As one of the kingdom's royal candidates, she possesses extraordinary magical ability and could stand at the very summit of the nation.</span></div>
+      </figure>
+      <figure class="case">
+        <figcaption>Short title</figcaption>
+        <div class="region" id="title"><span class="region-text">Emilia</span></div>
+      </figure>
+      <figure class="case">
+        <figcaption>Emergency unbreakable token</figcaption>
+        <div class="region paragraph" id="long-token"><span class="region-text">Supercalifragilisticexpialidocious</span></div>
+      </figure>
+    </main>
+    <pre id="results">Running…</pre>
+    <script src="../text-fit.js"></script>
+    <script src="text-fit-fixture.js"></script>
+  </body>
+</html>
