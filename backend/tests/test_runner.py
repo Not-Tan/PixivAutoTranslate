@@ -1,0 +1,98 @@
+import asyncio
+import tempfile
+import unittest
+
+from pixiv_translate.cache import ResultCache
+from pixiv_translate.models import PerformanceDiagnostics, TranslationResult
+from pixiv_translate.runner import TranslationRunner
+
+
+def result_for(source_url: str | None) -> TranslationResult:
+    return TranslationResult(
+        image_width=100,
+        image_height=200,
+        source_url=source_url,
+        regions=[],
+        diagnostics=PerformanceDiagnostics(),
+    )
+
+
+class FakePipeline:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.active = 0
+        self.max_active = 0
+
+    async def process(
+        self,
+        _image_bytes,
+        source_url,
+        _on_progress,
+        image_download_ms=None,
+    ):
+        self.calls += 1
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        await asyncio.sleep(0.02)
+        self.active -= 1
+        result = result_for(source_url)
+        result.diagnostics.image_download_ms = image_download_ms
+        return result
+
+
+async def ignore_progress(*_args):
+    return None
+
+
+class ResultCacheTest(unittest.TestCase):
+    def test_disk_cache_reuses_content_for_a_different_url(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResultCache(directory, namespace="test")
+            content_hash = cache.hash_content(b"same image")
+            original = result_for("https://i.pximg.net/first.png")
+            self.assertTrue(cache.put(content_hash, original.source_url, original))
+
+            reloaded = ResultCache(directory, namespace="test")
+            cached = reloaded.get(
+                content_hash, "https://i.pximg.net/second.png"
+            )
+
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached.image_width, 100)
+
+
+class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_completed_result_is_reused_without_running_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = FakePipeline()
+            runner = TranslationRunner(pipeline, ResultCache(directory, "test"))
+
+            first = await runner.process(
+                b"image", "https://i.pximg.net/one.png", ignore_progress, 10
+            )
+            second = await runner.process(
+                b"image", "https://i.pximg.net/one.png", ignore_progress, 2
+            )
+
+            self.assertFalse(first.cache_hit)
+            self.assertTrue(second.cache_hit)
+            self.assertTrue(second.result.diagnostics.cache_hit)
+            self.assertEqual(second.result.diagnostics.image_download_ms, 2)
+            self.assertEqual(pipeline.calls, 1)
+
+    async def test_only_one_unique_image_is_processed_at_a_time(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = FakePipeline()
+            runner = TranslationRunner(pipeline, ResultCache(directory, "test"))
+
+            await asyncio.gather(
+                runner.process(b"first", None, ignore_progress),
+                runner.process(b"second", None, ignore_progress),
+            )
+
+            self.assertEqual(pipeline.calls, 2)
+            self.assertEqual(pipeline.max_active, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
