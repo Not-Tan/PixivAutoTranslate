@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 
 class JobStage(StrEnum):
@@ -41,6 +41,10 @@ class TextRegion(BaseModel):
     confidence: float = Field(ge=0, le=1)
     orientation: Literal["vertical", "horizontal", "unknown"] = "unknown"
     recognition_provider: Literal["mock", "paddleocr", "mangaocr"] = "paddleocr"
+    bubble_bbox: BoundingBox | None = None
+    cleanup_mode: Literal["none", "inpaint", "covered"] = "none"
+    text_mask_pixels: int | None = Field(default=None, ge=0)
+    typeset_font_size: int | None = Field(default=None, gt=0)
 
 
 class PerformanceDiagnostics(BaseModel):
@@ -56,6 +60,7 @@ class PerformanceDiagnostics(BaseModel):
     ocr_detection_input_height: int | None = Field(default=None, gt=0)
     ocr_recognition_ms: float | None = Field(default=None, ge=0)
     ocr_recognition_crops: int | None = Field(default=None, ge=0)
+    ocr_filtered_blocks: int | None = Field(default=None, ge=0)
     ocr_other_ms: float | None = Field(default=None, ge=0)
     ocr_total_ms: float | None = Field(default=None, ge=0)
     manga_ocr_model_load_ms: float | None = Field(default=None, ge=0)
@@ -70,6 +75,13 @@ class PerformanceDiagnostics(BaseModel):
     ollama_model_load_ms: float | None = Field(default=None, ge=0)
     ollama_prompt_eval_ms: float | None = Field(default=None, ge=0)
     ollama_eval_ms: float | None = Field(default=None, ge=0)
+    bubble_detection_ms: float | None = Field(default=None, ge=0)
+    text_mask_ms: float | None = Field(default=None, ge=0)
+    cleanup_ms: float | None = Field(default=None, ge=0)
+    typesetting_ms: float | None = Field(default=None, ge=0)
+    raster_encoding_ms: float | None = Field(default=None, ge=0)
+    raster_total_ms: float | None = Field(default=None, ge=0)
+    rendered_image_bytes: int | None = Field(default=None, ge=0)
     backend_pipeline_ms: float | None = Field(default=None, ge=0)
 
 
@@ -78,7 +90,10 @@ class TranslationResult(BaseModel):
     image_height: int = Field(gt=0)
     source_url: str | None = None
     regions: list[TextRegion]
+    rendered_image_available: bool = False
     diagnostics: PerformanceDiagnostics = Field(default_factory=PerformanceDiagnostics)
+
+    _rendered_image_bytes: bytes | None = PrivateAttr(default=None)
 
 
 class JobEvent(BaseModel):
@@ -93,6 +108,7 @@ class JobAccepted(BaseModel):
     id: str
     status_url: str
     events_url: str
+    rendered_url: str
 
 
 class JobSnapshot(BaseModel):
