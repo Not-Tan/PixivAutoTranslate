@@ -47,6 +47,11 @@ class MangaOcrRefiner:
 
     _JAPANESE_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
     _MIN_HIGH_CONFIDENCE_AGREEMENT = 0.96
+    _MIN_LOW_CONFIDENCE_AGREEMENT = 0.25
+    _MIN_UNCORROBORATED_CONFIDENCE = 0.50
+    _MIN_REPLACEMENT_AREA = 0.0005
+    _MIN_JAPANESE_CHARACTERS = 2
+    _MIN_JAPANESE_DENSITY = 0.35
 
     def __init__(
         self,
@@ -245,22 +250,34 @@ class MangaOcrRefiner:
         refined_text: str,
     ) -> bool:
         manga_japanese = "".join(self._JAPANESE_TEXT.findall(refined_text))
-        if not manga_japanese:
+        compact_manga = "".join(refined_text.split())
+        if (
+            len(manga_japanese) < self._MIN_JAPANESE_CHARACTERS
+            or len(manga_japanese) / max(1, len(compact_manga))
+            < self._MIN_JAPANESE_DENSITY
+            or region.bbox.width * region.bbox.height
+            < self._MIN_REPLACEMENT_AREA
+        ):
             return False
 
         paddle_japanese = "".join(
             self._JAPANESE_TEXT.findall(region.source_text)
         )
-        if not paddle_japanese or region.confidence < self.confidence_threshold:
-            return True
+        if not paddle_japanese:
+            # Manga OCR can turn texture, rain, or outlined sound effects into
+            # plausible Japanese. Require a credible detector/recognizer score
+            # before it can replace a non-Japanese Paddle reading.
+            return region.confidence >= self._MIN_UNCORROBORATED_CONFIDENCE
 
-        # A specialist result should not displace a strong Japanese Paddle
-        # reading when the two models substantially disagree. This catches
-        # occasional Manga OCR regressions on clean, long printed panels while
-        # still allowing small consensus corrections.
         agreement = SequenceMatcher(
             None,
             paddle_japanese,
             manga_japanese,
         ).ratio()
+        if region.confidence < self.confidence_threshold:
+            return agreement >= self._MIN_LOW_CONFIDENCE_AGREEMENT
+
+        # A specialist result should not displace a strong Japanese Paddle
+        # reading when the two models substantially disagree. Identical output
+        # is also left untouched so diagnostics retain the original provider.
         return self._MIN_HIGH_CONFIDENCE_AGREEMENT <= agreement < 1.0

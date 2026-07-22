@@ -44,6 +44,7 @@ class OcrTimings:
     total_ms: float = 0.0
     detection_input_width: int | None = None
     detection_input_height: int | None = None
+    detection_passes: int | None = None
     recognition_crops: int = 0
 
 
@@ -85,6 +86,10 @@ class PaddleOcrExtractor:
 
     DETECTION_MODEL = "PP-OCRv5_mobile_det"
     RECOGNITION_MODEL = "PP-OCRv5_mobile_rec"
+    SPARSE_DETECTION_LIMIT = 2
+    FALLBACK_DETECTION_LONG_SIDE = 1600
+    SPARSE_TILE_RANGES = ((0.0, 0.55), (0.45, 1.0))
+    DUPLICATE_OVERLAP_RATIO = 0.60
 
     def __init__(
         self,
@@ -173,21 +178,32 @@ class PaddleOcrExtractor:
         )
 
         detection_started = perf_counter()
-        detection_results = list(
-            detector.predict(
-                input=np.asarray(detection_image),
-                batch_size=1,
-                limit_side_len=self.detection_max_side,
-                limit_type="max",
+        detected = self._detect_regions(
+            detector,
+            np,
+            detection_image,
+        )
+        timings.detection_passes = 1
+        fallback_tiles = self._sparse_detection_fallbacks(
+            rgb_image,
+            detected,
+        )
+        for fallback_image, tile_bbox in fallback_tiles:
+            tile_detected = self._detect_regions(
+                detector,
+                np,
+                fallback_image,
             )
-        )
+            fallback_detected = [
+                self._map_detection_from_tile(region, tile_bbox)
+                for region in tile_detected
+            ]
+            detected = self._merge_detections(detected, fallback_detected)
+            timings.detection_input_width, timings.detection_input_height = (
+                fallback_image.size
+            )
+            timings.detection_passes += 1
         timings.detection_ms = (perf_counter() - detection_started) * 1000
-        detection_payloads = [
-            self._json_payload(result) for result in detection_results
-        ]
-        detected = self.parse_detection_payloads(
-            detection_payloads, detection_image.size
-        )
         crops = [self._crop_region(rgb_image, region.bbox) for region in detected]
         timings.recognition_crops = len(crops)
 
@@ -215,6 +231,114 @@ class PaddleOcrExtractor:
         )
         timings.other_ms = max(0.0, timings.total_ms - measured_ms)
         return OcrExtraction(regions=recognized, timings=timings)
+
+    def _detect_regions(
+        self,
+        detector,
+        numpy_module,
+        image: Image.Image,
+    ) -> list[DetectedRegion]:
+        results = list(
+            detector.predict(
+                input=numpy_module.asarray(image),
+                batch_size=1,
+                limit_side_len=self.detection_max_side,
+                limit_type="max",
+            )
+        )
+        payloads = [self._json_payload(result) for result in results]
+        return self.parse_detection_payloads(payloads, image.size)
+
+    def _sparse_detection_fallbacks(
+        self,
+        source: Image.Image,
+        detected: list[DetectedRegion],
+    ) -> list[tuple[Image.Image, BoundingBox]]:
+        if len(detected) > self.SPARSE_DETECTION_LIMIT:
+            return []
+        target_long_side = min(
+            self.FALLBACK_DETECTION_LONG_SIDE,
+            self.detection_max_side,
+        )
+        source_width, source_height = source.size
+        tiles: list[tuple[Image.Image, BoundingBox]] = []
+        for left_ratio, right_ratio in self.SPARSE_TILE_RANGES:
+            left = round(left_ratio * source_width)
+            right = round(right_ratio * source_width)
+            tile = source.crop((left, 0, max(left + 1, right), source_height))
+            scale = target_long_side / max(tile.size)
+            resized = tuple(max(1, round(side * scale)) for side in tile.size)
+            if resized != tile.size:
+                tile = tile.resize(resized, Image.Resampling.LANCZOS)
+            tiles.append(
+                (
+                    tile,
+                    BoundingBox(
+                        x=left_ratio,
+                        y=0.0,
+                        width=right_ratio - left_ratio,
+                        height=1.0,
+                    ),
+                )
+            )
+        return tiles
+
+    @staticmethod
+    def _map_detection_from_tile(
+        region: DetectedRegion,
+        tile_bbox: BoundingBox,
+    ) -> DetectedRegion:
+        return DetectedRegion(
+            bbox=BoundingBox(
+                x=tile_bbox.x + region.bbox.x * tile_bbox.width,
+                y=tile_bbox.y + region.bbox.y * tile_bbox.height,
+                width=region.bbox.width * tile_bbox.width,
+                height=region.bbox.height * tile_bbox.height,
+            ),
+            confidence=region.confidence,
+        )
+
+    @classmethod
+    def _merge_detections(
+        cls,
+        primary: list[DetectedRegion],
+        fallback: list[DetectedRegion],
+    ) -> list[DetectedRegion]:
+        merged = list(primary)
+        for candidate in fallback:
+            duplicate_index = next(
+                (
+                    index
+                    for index, existing in enumerate(merged)
+                    if cls._overlap_over_smaller_area(
+                        existing.bbox,
+                        candidate.bbox,
+                    )
+                    >= cls.DUPLICATE_OVERLAP_RATIO
+                ),
+                None,
+            )
+            if duplicate_index is None:
+                merged.append(candidate)
+            elif candidate.confidence > merged[duplicate_index].confidence:
+                merged[duplicate_index] = candidate
+        return merged
+
+    @staticmethod
+    def _overlap_over_smaller_area(
+        first: BoundingBox,
+        second: BoundingBox,
+    ) -> float:
+        left = max(first.x, second.x)
+        top = max(first.y, second.y)
+        right = min(first.x + first.width, second.x + second.width)
+        bottom = min(first.y + first.height, second.y + second.height)
+        intersection = max(0.0, right - left) * max(0.0, bottom - top)
+        smaller_area = min(
+            first.width * first.height,
+            second.width * second.height,
+        )
+        return intersection / smaller_area if smaller_area > 0 else 0.0
 
     def _get_models(self):
         if self._detector is not None and self._recognizer is not None:

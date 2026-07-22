@@ -80,6 +80,41 @@ class MangaOcrRefinerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.timings.refined_blocks, 0)
         self.assertEqual(result.timings.fallback_blocks, 1)
 
+    async def test_low_confidence_non_japanese_source_cannot_be_replaced(self) -> None:
+        refiner = MangaOcrRefiner()
+        refiner._model = FakeMangaOcr(["\u5fc3\u7406\u5b66\u4e00"])
+        original = RecognizedRegion(
+            bbox=BoundingBox(x=0.1, y=0.1, width=0.3, height=0.6),
+            source_text="Mmp",
+            confidence=0.41,
+            orientation="vertical",
+        )
+
+        result = await refiner.refine(
+            Image.new("RGB", (200, 300), "white"), [original]
+        )
+
+        self.assertEqual(result.regions, [original])
+        self.assertEqual(result.timings.refined_blocks, 0)
+        self.assertEqual(result.timings.fallback_blocks, 1)
+
+    async def test_tiny_detection_cannot_be_promoted_by_manga_ocr(self) -> None:
+        refiner = MangaOcrRefiner()
+        refiner._model = FakeMangaOcr(["\u4eba\u9593"])
+        original = RecognizedRegion(
+            bbox=BoundingBox(x=0.1, y=0.1, width=0.01, height=0.01),
+            source_text="O",
+            confidence=0.95,
+            orientation="vertical",
+        )
+
+        result = await refiner.refine(
+            Image.new("RGB", (200, 300), "white"), [original]
+        )
+
+        self.assertEqual(result.regions, [original])
+        self.assertEqual(result.timings.refined_blocks, 0)
+
     async def test_disagreeing_result_does_not_replace_strong_japanese(self) -> None:
         refiner = MangaOcrRefiner(confidence_threshold=0.78)
         refiner._model = FakeMangaOcr(["\u5c06\u5c11\u5973\u4e9c\u4eba\u7a2e\u3067\u3059"])

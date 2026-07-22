@@ -61,6 +61,7 @@ class PerformanceDiagnostics(BaseModel):
     ocr_detection_ms: float | None = Field(default=None, ge=0)
     ocr_detection_input_width: int | None = Field(default=None, gt=0)
     ocr_detection_input_height: int | None = Field(default=None, gt=0)
+    ocr_detection_passes: int | None = Field(default=None, ge=1)
     ocr_recognition_ms: float | None = Field(default=None, ge=0)
     ocr_recognition_crops: int | None = Field(default=None, ge=0)
     ocr_filtered_blocks: int | None = Field(default=None, ge=0)

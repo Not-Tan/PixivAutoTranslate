@@ -16,7 +16,7 @@ from .factory import build_pipeline
 from .job_logging import configure_job_logger
 from .jobs import JobStore
 from .models import JobAccepted, JobSnapshot, JobStage
-from .protocol import BACKEND_VERSION, PROTOCOL_VERSION
+from .protocol import BACKEND_VERSION, CACHE_PIPELINE_REVISION, PROTOCOL_VERSION
 from .runner import RunOutcome, TranslationRunner
 
 
@@ -34,6 +34,7 @@ prewarm_status: dict[str, str] = {
 
 cache_namespace = json.dumps(
     {
+        "pipeline_revision": CACHE_PIPELINE_REVISION,
         "ocr_provider": settings.ocr_provider,
         "ocr_detection_max_side": settings.ocr_detection_max_side,
         "manga_ocr_enabled": settings.manga_ocr_enabled,

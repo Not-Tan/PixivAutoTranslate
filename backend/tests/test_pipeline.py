@@ -77,7 +77,7 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(result.regions[0].cleanup_mode, {"masked", "covered"})
         self.assertEqual(inpainting_payloads, [{"mode": "raster"}])
 
-    def test_tiny_low_confidence_non_japanese_noise_is_filtered(self) -> None:
+    def test_tiny_or_weak_ocr_noise_is_filtered(self) -> None:
         noise = RecognizedRegion(
             bbox=BoundingBox(x=0.5, y=0.5, width=0.03, height=0.03),
             source_text="O",
@@ -85,11 +85,23 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
             orientation="unknown",
         )
         japanese = replace(noise, source_text="\u30a8", confidence=0.43)
-        confident_latin = replace(noise, source_text="A", confidence=0.95)
+        confident_latin = replace(noise, source_text="AB", confidence=0.95)
 
         self.assertFalse(TranslationPipeline._keep_text_block(noise))
-        self.assertTrue(TranslationPipeline._keep_text_block(japanese))
+        self.assertFalse(TranslationPipeline._keep_text_block(japanese))
         self.assertTrue(TranslationPipeline._keep_text_block(confident_latin))
+
+    def test_uncorroborated_low_confidence_manga_ocr_is_filtered(self) -> None:
+        hallucination = RecognizedRegion(
+            bbox=BoundingBox(x=0.1, y=0.1, width=0.25, height=0.5),
+            source_text="\u5fc3\u7406\u5b66",
+            source_segments=("Mmp",),
+            confidence=0.41,
+            orientation="vertical",
+            recognition_provider="mangaocr",
+        )
+
+        self.assertFalse(TranslationPipeline._keep_text_block(hallucination))
 
     async def test_pipeline_sorts_regions_right_to_left_before_translation(self) -> None:
         class Extractor:
@@ -236,6 +248,28 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             blocks[0].source_segments,
             ("right top", "right bottom", "left column"),
+        )
+
+    def test_neighbor_chain_cannot_merge_across_an_image(self) -> None:
+        regions = [
+            RecognizedRegion(
+                bbox=BoundingBox(x=x, y=0.1, width=0.04, height=0.7),
+                source_text=f"column {index}",
+                confidence=0.9,
+                orientation="vertical",
+            )
+            for index, x in enumerate((0.05, 0.12, 0.19, 0.26, 0.33, 0.40))
+        ]
+
+        blocks = TranslationPipeline._group_vertical_text_blocks(regions)
+
+        self.assertGreater(len(blocks), 1)
+        self.assertTrue(
+            all(
+                block.bbox.width
+                <= TranslationPipeline.MAX_MERGED_VERTICAL_BLOCK_WIDTH
+                for block in blocks
+            )
         )
 
     async def test_pipeline_translates_a_vertical_block_once(self) -> None:
@@ -482,6 +516,7 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         detector = Detector()
         recognizer = Recognizer()
         extractor = PaddleOcrExtractor(detection_max_side=1920)
+        extractor.SPARSE_DETECTION_LIMIT = 0
         extractor._detector = detector
         extractor._recognizer = recognizer
 
@@ -499,7 +534,75 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extraction.regions[0].source_text, "縦書き")
         self.assertEqual(extraction.timings.detection_input_width, 1920)
         self.assertEqual(extraction.timings.detection_input_height, 960)
+        self.assertEqual(extraction.timings.detection_passes, 1)
         self.assertEqual(extraction.timings.recognition_crops, 1)
+
+    def test_sparse_image_gets_upscaled_overlapping_tile_passes(self) -> None:
+        class Detector:
+            input_shapes = []
+
+            def predict(self, input, **_kwargs):
+                self.input_shapes.append(input.shape)
+                height, width = input.shape[:2]
+
+                def polygon(left, top, right, bottom):
+                    return [
+                        [left * width, top * height],
+                        [right * width, top * height],
+                        [right * width, bottom * height],
+                        [left * width, bottom * height],
+                    ]
+
+                call = len(self.input_shapes)
+                if call == 1:
+                    polygons = [polygon(0.70, 0.10, 0.85, 0.45)]
+                    scores = [0.80]
+                elif call == 2:
+                    polygons = []
+                    scores = []
+                else:
+                    # Coordinates are local to the 0.45-1.0 right tile. The
+                    # first maps onto the primary box; the second is new.
+                    polygons = [
+                        polygon(0.4545, 0.10, 0.7273, 0.45),
+                        polygon(0.5455, 0.55, 0.8182, 0.90),
+                    ]
+                    scores = [0.80, 0.92]
+                return [{"res": {"dt_polys": polygons, "dt_scores": scores}}]
+
+        class Recognizer:
+            crop_shapes = []
+
+            def predict(self, input, **_kwargs):
+                self.crop_shapes = [crop.shape for crop in input]
+                return [
+                    {
+                        "res": {
+                            "rec_text": f"\u6587\u5b57{index}",
+                            "rec_score": 0.9,
+                        }
+                    }
+                    for index, _crop in enumerate(input)
+                ]
+
+        detector = Detector()
+        recognizer = Recognizer()
+        extractor = PaddleOcrExtractor(detection_max_side=1920)
+        extractor._detector = detector
+        extractor._recognizer = recognizer
+
+        extraction = extractor._extract_sync(
+            Image.new("RGB", (800, 1200), "white")
+        )
+
+        self.assertEqual(
+            [max(shape[:2]) for shape in detector.input_shapes],
+            [1200, 1600, 1600],
+        )
+        self.assertEqual(len(extraction.regions), 2)
+        self.assertEqual(len(recognizer.crop_shapes), 2)
+        self.assertEqual(extraction.timings.detection_passes, 3)
+        self.assertEqual(extraction.timings.recognition_crops, 2)
 
     def test_detection_payload_maps_to_original_normalized_crop(self) -> None:
         detected = PaddleOcrExtractor.parse_detection_payloads(

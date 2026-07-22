@@ -27,6 +27,11 @@ ProgressCallback = Callable[[JobStage, str, float, dict | None], Awaitable[None]
 class TranslationPipeline:
     VERTICAL_OVERLAY_ASPECT_RATIO = 0.55
     MAX_VERTICAL_OVERLAY_WIDTH = 0.48
+    MAX_MERGED_VERTICAL_BLOCK_WIDTH = 0.36
+    MIN_TINY_BLOCK_AREA = 0.001
+    MIN_TINY_BLOCK_CONFIDENCE = 0.75
+    MIN_BLOCK_CONFIDENCE = 0.30
+    MIN_UNCORROBORATED_MANGA_CONFIDENCE = 0.55
     _JAPANESE_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
 
     def __init__(
@@ -113,6 +118,7 @@ class TranslationPipeline:
                     "detection": extraction.timings.detection_ms,
                     "detection_input_width": extraction.timings.detection_input_width,
                     "detection_input_height": extraction.timings.detection_input_height,
+                    "detection_passes": extraction.timings.detection_passes,
                     "recognition": extraction.timings.recognition_ms,
                     "recognition_crops": extraction.timings.recognition_crops,
                     "other": extraction.timings.other_ms,
@@ -213,6 +219,7 @@ class TranslationPipeline:
             ocr_detection_ms=extraction.timings.detection_ms,
             ocr_detection_input_width=extraction.timings.detection_input_width,
             ocr_detection_input_height=extraction.timings.detection_input_height,
+            ocr_detection_passes=extraction.timings.detection_passes,
             ocr_recognition_ms=extraction.timings.recognition_ms,
             ocr_recognition_crops=extraction.timings.recognition_crops,
             ocr_filtered_blocks=filtered_blocks,
@@ -254,11 +261,31 @@ class TranslationPipeline:
 
     @classmethod
     def _keep_text_block(cls, region: RecognizedRegion) -> bool:
-        if cls._JAPANESE_TEXT.search(region.source_text):
-            return True
         compact = "".join(region.source_text.split())
-        is_tiny = region.bbox.width * region.bbox.height < 0.005
-        return not (len(compact) <= 2 and region.confidence < 0.7 and is_tiny)
+        if not compact:
+            return False
+
+        area = region.bbox.width * region.bbox.height
+        if area < cls.MIN_TINY_BLOCK_AREA:
+            return (
+                region.confidence >= cls.MIN_TINY_BLOCK_CONFIDENCE
+                and len(compact) >= 2
+            )
+        if region.confidence < cls.MIN_BLOCK_CONFIDENCE:
+            return False
+
+        has_japanese = bool(cls._JAPANESE_TEXT.search(region.source_text))
+        if not has_japanese:
+            return region.confidence >= 0.70 and len(compact) >= 2
+
+        if region.recognition_provider == "mangaocr" and region.source_segments:
+            paddle_text = "".join(region.source_segments)
+            if (
+                not cls._JAPANESE_TEXT.search(paddle_text)
+                and region.confidence < cls.MIN_UNCORROBORATED_MANGA_CONFIDENCE
+            ):
+                return False
+        return True
 
     async def render_cached(
         self,
@@ -309,14 +336,22 @@ class TranslationPipeline:
 
             while pending:
                 current = pending.pop()
-                neighbors = [
-                    candidate
-                    for candidate in unvisited
-                    if cls._vertical_regions_are_neighbors(
+                candidates = sorted(
+                    unvisited,
+                    key=lambda candidate: abs(
+                        cls._horizontal_center(vertical[current])
+                        - cls._horizontal_center(vertical[candidate])
+                    ),
+                )
+                for candidate in candidates:
+                    component = [vertical[index] for index in component_indices]
+                    if not cls._vertical_regions_are_neighbors(
                         vertical[current], vertical[candidate]
-                    )
-                ]
-                for candidate in neighbors:
+                    ) or not cls._vertical_component_can_include(
+                        component,
+                        vertical[candidate],
+                    ):
+                        continue
                     unvisited.remove(candidate)
                     component_indices.append(candidate)
                     pending.append(candidate)
@@ -329,6 +364,17 @@ class TranslationPipeline:
             )
 
         return grouped
+
+    @classmethod
+    def _vertical_component_can_include(
+        cls,
+        component: list[RecognizedRegion],
+        candidate: RecognizedRegion,
+    ) -> bool:
+        regions = [*component, candidate]
+        left = min(region.bbox.x for region in regions)
+        right = max(region.bbox.x + region.bbox.width for region in regions)
+        return right - left <= cls.MAX_MERGED_VERTICAL_BLOCK_WIDTH
 
     @staticmethod
     def _vertical_regions_are_neighbors(

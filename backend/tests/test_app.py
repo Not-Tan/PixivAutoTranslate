@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 import threading
 import time
@@ -13,6 +14,7 @@ import pixiv_translate.app as app_module
 from pixiv_translate.cache import ResultCache
 from pixiv_translate.jobs import JobStore
 from pixiv_translate.models import JobStage, PerformanceDiagnostics, TranslationResult
+from pixiv_translate.protocol import CACHE_PIPELINE_REVISION
 from pixiv_translate.runner import RunOutcome, TranslationRunner
 
 
@@ -105,6 +107,14 @@ class AppApiTest(unittest.TestCase):
                 return accepted, snapshot
             time.sleep(0.01)
         self.fail("Job did not reach a terminal snapshot.")
+
+    def test_cache_namespace_includes_capture_pipeline_revision(self) -> None:
+        namespace = json.loads(app_module.cache_namespace)
+
+        self.assertEqual(
+            namespace["pipeline_revision"],
+            CACHE_PIPELINE_REVISION,
+        )
 
     def test_submit_poll_and_fetch_png_then_repeat_as_cache_hit(self) -> None:
         accepted, snapshot = self._submit_and_poll()
