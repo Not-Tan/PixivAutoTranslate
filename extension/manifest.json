@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Pixiv AutoTranslate (Skeleton)",
   "version": "0.1.0",
-  "description": "Streams Pixiv artwork to a local translation pipeline and overlays translated text.",
+  "description": "Cleans and typesets Pixiv artwork with a local translation pipeline.",
   "permissions": [
     "activeTab",
     "storage",
