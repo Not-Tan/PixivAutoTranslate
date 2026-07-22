@@ -2,11 +2,15 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
+from pixiv_translate.glossary import GlossaryEntry, TranslationGlossary
 from pixiv_translate.translators import OllamaTranslator
 
 
+MODEL = "translategemma:12b-it-q4_K_M"
+
+
 def translator() -> OllamaTranslator:
-    instance = OllamaTranslator(model="translategemma:4b")
+    instance = OllamaTranslator(model=MODEL)
     instance._digest = "sha256:test"
     return instance
 
@@ -21,7 +25,7 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
 
         payload = instance._quality_payload([(0, "森は危険だ"), (1, "エミリア")])
 
-        self.assertEqual(payload["model"], "translategemma:4b")
+        self.assertEqual(payload["model"], MODEL)
         self.assertEqual(len(payload["messages"]), 1)
         self.assertEqual(payload["messages"][0]["role"], "user")
         prompt = payload["messages"][0]["content"]
@@ -87,7 +91,7 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
         instance = translator()
         self.assertEqual(
             await instance.cache_identity(),
-            "translategemma:4b@sha256:test",
+            f"{MODEL}@sha256:test|glossary:{instance.glossary.digest}",
         )
 
     async def test_missing_model_has_actionable_pull_command(self) -> None:
@@ -102,11 +106,11 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
             instance,
             "_request",
             side_effect=RuntimeError(
-                'Ollama model "translategemma:4b" is not installed. '
-                "Run: ollama pull translategemma:4b"
+                f'Ollama model "{MODEL}" is not installed. '
+                f"Run: ollama pull {MODEL}"
             ),
         ):
-            with self.assertRaisesRegex(RuntimeError, "ollama pull translategemma:4b"):
+            with self.assertRaisesRegex(RuntimeError, f"ollama pull {MODEL}"):
                 await instance.translate(["森"])
 
     async def test_prewarm_uses_translate_gemma_context(self) -> None:
@@ -124,7 +128,30 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(captured[0]["options"]["num_ctx"], instance.CONTEXT)
         self.assertEqual(captured[0]["keep_alive"], "30m")
-        self.assertEqual(captured[0]["model"], "translategemma:4b")
+        self.assertEqual(captured[0]["model"], MODEL)
+
+    async def test_glossary_is_prompted_and_missing_required_name_is_repaired(self) -> None:
+        glossary = TranslationGlossary([GlossaryEntry("スバル", "Subaru")])
+        instance = OllamaTranslator(model=MODEL, glossary=glossary)
+        instance._digest = "sha256:test"
+        with patch.object(
+            instance,
+            "_request",
+            side_effect=[
+                response("[0] I need to find Sven."),
+                response("[0] I need to find Subaru."),
+            ],
+        ) as request:
+            output = await instance.translate(["スベルを探さないと"])
+
+        self.assertEqual(output.texts, ["I need to find Subaru."])
+        self.assertEqual(output.timings.repair_count, 1)
+        repair_payload = instance._quality_payload([(0, "スベルを探さないと")], repair=True)
+        repair_prompt = repair_payload["messages"][0]["content"]
+        self.assertIn("スバル => Subaru", repair_prompt)
+        self.assertIn("[0] スバルを探さないと", repair_prompt)
+        self.assertNotIn("[0] スベルを探さないと", repair_prompt)
+        self.assertEqual(request.call_count, 2)
 
     async def test_timings_and_token_throughput_are_exposed(self) -> None:
         instance = translator()
