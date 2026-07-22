@@ -47,7 +47,7 @@ class MangaOcrRefiner:
 
     _JAPANESE_TEXT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
     _MIN_HIGH_CONFIDENCE_AGREEMENT = 0.96
-    _MIN_LOW_CONFIDENCE_AGREEMENT = 0.25
+    _MIN_LOW_CONFIDENCE_AGREEMENT = 0.55
     _MIN_UNCORROBORATED_CONFIDENCE = 0.50
     _MIN_REPLACEMENT_AREA = 0.0005
     _MIN_JAPANESE_CHARACTERS = 2
@@ -108,9 +108,16 @@ class MangaOcrRefiner:
         )
 
     def should_refine(self, region: RecognizedRegion) -> bool:
+        compact = "".join(
+            character
+            for character in region.source_text
+            if not character.isspace()
+        )
+        if len(compact) < 2 and region.detection_kind != "outlined":
+            return False
         japanese_density, latin_or_digit_count, meaningful_count = self._selection_evidence(region)
         substantial_corruption = (
-            latin_or_digit_count >= 2
+            latin_or_digit_count >= 1
             and latin_or_digit_count / max(1, meaningful_count) >= 0.15
         )
         return (
@@ -317,6 +324,10 @@ class MangaOcrRefiner:
             # plausible Japanese. Require a credible detector/recognizer score
             # before it can replace a non-Japanese Paddle reading.
             return region.confidence >= self._MIN_UNCORROBORATED_CONFIDENCE
+
+        length_ratio = len(manga_japanese) / max(1, len(paddle_japanese))
+        if not 0.65 <= length_ratio <= 1.50:
+            return False
 
         agreement = SequenceMatcher(
             None,
