@@ -13,6 +13,7 @@ from pixiv_translate.ocr import (
 )
 from pixiv_translate.pipeline import TranslationPipeline
 from pixiv_translate.refiners import BlockRefinement, RefinementTimings
+from pixiv_translate.rendering import RasterRenderer
 from pixiv_translate.translators import TranslationOutput, TranslationTimings
 
 
@@ -53,6 +54,42 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
                 JobStage.INPAINTING,
             ],
         )
+
+    async def test_pipeline_attaches_a_rendered_png_when_enabled(self) -> None:
+        image_file = BytesIO()
+        Image.new("RGB", (320, 480), "white").save(image_file, format="PNG")
+        inpainting_payloads = []
+
+        async def progress(stage, _message, _value, payload):
+            if stage == JobStage.INPAINTING:
+                inpainting_payloads.append(payload)
+
+        result = await TranslationPipeline(renderer=RasterRenderer()).process(
+            image_file.getvalue(),
+            None,
+            progress,
+        )
+
+        self.assertTrue(result.rendered_image_available)
+        self.assertTrue(result._rendered_image_bytes.startswith(b"\x89PNG"))
+        self.assertGreater(result.diagnostics.rendered_image_bytes, 0)
+        self.assertIsNotNone(result.regions[0].bubble_bbox)
+        self.assertIn(result.regions[0].cleanup_mode, {"inpaint", "covered"})
+        self.assertEqual(inpainting_payloads, [{"mode": "raster"}])
+
+    def test_tiny_low_confidence_non_japanese_noise_is_filtered(self) -> None:
+        noise = RecognizedRegion(
+            bbox=BoundingBox(x=0.5, y=0.5, width=0.03, height=0.03),
+            source_text="O",
+            confidence=0.43,
+            orientation="unknown",
+        )
+        japanese = replace(noise, source_text="\u30a8", confidence=0.43)
+        confident_latin = replace(noise, source_text="A", confidence=0.95)
+
+        self.assertFalse(TranslationPipeline._keep_text_block(noise))
+        self.assertTrue(TranslationPipeline._keep_text_block(japanese))
+        self.assertTrue(TranslationPipeline._keep_text_block(confident_latin))
 
     async def test_pipeline_sorts_regions_right_to_left_before_translation(self) -> None:
         class Extractor:
