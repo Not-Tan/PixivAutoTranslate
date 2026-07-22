@@ -1,6 +1,7 @@
 from .config import Settings
 from .ocr import MockTextExtractor, PaddleOcrExtractor
 from .pipeline import TranslationPipeline
+from .refiners import MangaOcrRefiner
 from .translators import MockTranslator, OllamaTranslator
 
 
@@ -15,6 +16,16 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
     else:
         extractor = MockTextExtractor()
 
+    block_refiner = None
+    if settings.manga_ocr_enabled:
+        block_refiner = MangaOcrRefiner(
+            model_name=settings.manga_ocr_model,
+            confidence_threshold=settings.manga_ocr_confidence_threshold,
+            padding_ratio=settings.manga_ocr_padding_ratio,
+            force_cpu=settings.manga_ocr_force_cpu,
+            model_cache_dir=settings.model_cache_dir,
+        )
+
     if settings.translator_provider == "ollama":
         translator = OllamaTranslator(
             model=settings.ollama_model,
@@ -26,4 +37,8 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
     else:
         translator = MockTranslator()
 
-    return TranslationPipeline(extractor=extractor, translator=translator)
+    return TranslationPipeline(
+        extractor=extractor,
+        translator=translator,
+        block_refiner=block_refiner,
+    )
