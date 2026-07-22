@@ -74,7 +74,7 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result._rendered_image_bytes.startswith(b"\x89PNG"))
         self.assertGreater(result.diagnostics.rendered_image_bytes, 0)
         self.assertIsNotNone(result.regions[0].bubble_bbox)
-        self.assertIn(result.regions[0].cleanup_mode, {"inpaint", "covered"})
+        self.assertIn(result.regions[0].cleanup_mode, {"masked", "covered"})
         self.assertEqual(inpainting_payloads, [{"mode": "raster"}])
 
     def test_tiny_low_confidence_non_japanese_noise_is_filtered(self) -> None:

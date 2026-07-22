@@ -4,7 +4,7 @@ from io import BytesIO
 from PIL import Image, ImageDraw
 
 from pixiv_translate.models import BoundingBox, TextRegion
-from pixiv_translate.rendering import RasterRenderer, cv2
+from pixiv_translate.rendering import RasterRenderer
 
 
 def region_for(
@@ -26,8 +26,6 @@ def region_for(
 
 class RasterRendererTest(unittest.TestCase):
     def test_detects_white_panel_masks_text_and_typesets_translation(self) -> None:
-        if cv2 is None:
-            self.skipTest("OpenCV cleanup extra is not installed")
         image = Image.new("RGB", (480, 640), (105, 135, 105))
         draw = ImageDraw.Draw(image)
         draw.rectangle((70, 55, 305, 585), fill="white", outline="black", width=6)
@@ -46,7 +44,7 @@ class RasterRendererTest(unittest.TestCase):
         self.assertTrue(result.image_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(len(result.regions), 1)
         rendered_region = result.regions[0]
-        self.assertEqual(rendered_region.cleanup_mode, "inpaint")
+        self.assertEqual(rendered_region.cleanup_mode, "masked")
         self.assertGreater(rendered_region.text_mask_pixels, 100)
         self.assertGreaterEqual(rendered_region.typeset_font_size, 7)
         self.assertLess(rendered_region.bubble_bbox.x, region.source_bbox.x)

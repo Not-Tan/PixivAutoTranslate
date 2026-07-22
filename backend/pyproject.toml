@@ -24,8 +24,7 @@ manga-ocr = [
   "manga-ocr>=0.1.16,<0.2"
 ]
 cleanup = [
-  "numpy>=1.26,<3",
-  "opencv-contrib-python>=4.10,<5"
+  "numpy>=1.26,<3"
 ]
 
 [tool.setuptools.packages.find]

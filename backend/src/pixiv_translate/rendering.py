@@ -1,22 +1,26 @@
 from __future__ import annotations
 
 import os
+from collections import deque
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from .models import BoundingBox, TextRegion
 
 try:
-    import cv2
     import numpy as np
 except ImportError:  # pragma: no cover - exercised by the Pillow fallback
-    cv2 = None
     np = None
+
+# Kept as a compatibility export for older callers. Raster cleanup deliberately
+# avoids OpenCV because its native worker pool can terminate the backend when it
+# is mixed with PaddleOCR's runtime on Windows.
+cv2 = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +113,7 @@ class RasterRenderer:
         original = image.convert("RGB")
         width, height = original.size
         pixel_image = np.asarray(original).copy() if np is not None else None
+        gray_image = self._gray(pixel_image)
         plans: list[_RegionPlan] = []
 
         bubble_detection_ms = 0.0
@@ -120,6 +125,7 @@ class RasterRenderer:
             started = perf_counter()
             bubble = self._detect_bubble(
                 pixel_image,
+                gray_image,
                 source_box,
                 overlay_box,
                 width,
@@ -130,6 +136,7 @@ class RasterRenderer:
             started = perf_counter()
             mask = self._create_text_mask(
                 pixel_image,
+                gray_image,
                 source_box,
                 bubble,
                 width,
@@ -170,7 +177,7 @@ class RasterRenderer:
                             plan.typeset_box, width, height
                         ),
                         "cleanup_mode": (
-                            "inpaint"
+                            "masked"
                             if plan.bubble.detected and plan.mask_pixels > 0
                             else "covered"
                         ),
@@ -203,6 +210,7 @@ class RasterRenderer:
     def _detect_bubble(
         self,
         pixel_image: Any,
+        gray_image: Any,
         source_box: _PixelBox,
         overlay_box: _PixelBox,
         image_width: int,
@@ -215,7 +223,7 @@ class RasterRenderer:
             background=fallback_background,
             luminance=self._luminance(fallback_background),
         )
-        if cv2 is None or np is None or pixel_image is None:
+        if np is None or pixel_image is None or gray_image is None:
             return fallback
 
         search = source_box.union(overlay_box)
@@ -239,6 +247,7 @@ class RasterRenderer:
         )
         panel = self._detect_rectangular_panel(
             pixel_image,
+            gray_image,
             source_box,
             search,
             image_width,
@@ -246,111 +255,26 @@ class RasterRenderer:
         )
         if panel is not None:
             return panel
-        crop = pixel_image[search.top : search.bottom, search.left : search.right]
-        if crop.size == 0:
-            return fallback
-        gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-        otsu_threshold, _ = cv2.threshold(
-            blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-        )
-        light_threshold = max(175, min(238, int(otsu_threshold)))
-        light = (blurred >= light_threshold).astype("uint8")
-        kernel_size = max(3, min(9, (min(crop.shape[:2]) // 40) | 1))
-        kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)
-        )
-        light = cv2.morphologyEx(light, cv2.MORPH_CLOSE, kernel, iterations=2)
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(light, 8)
-
-        local_source = _PixelBox(
-            max(0, source_box.left - search.left),
-            max(0, source_box.top - search.top),
-            min(search.width, source_box.right - search.left),
-            min(search.height, source_box.bottom - search.top),
-        )
-        source_area = max(1, local_source.area)
-        best: tuple[float, int, _PixelBox, tuple[int, int, int], float] | None = None
-        for label in range(1, count):
-            x, y, component_width, component_height, component_area = (
-                int(value) for value in stats[label]
-            )
-            component_box = _PixelBox(
-                x, y, x + component_width, y + component_height
-            )
-            intersection = self._intersection(component_box, local_source)
-            if intersection is None:
-                continue
-            source_labels = labels[
-                local_source.top : local_source.bottom,
-                local_source.left : local_source.right,
-            ]
-            overlap_pixels = int(np.count_nonzero(source_labels == label))
-            overlap_ratio = overlap_pixels / source_area
-            containment = intersection.area / source_area
-            coverage = component_area / max(1, component_box.area)
-            if overlap_ratio < 0.16 or containment < 0.72 or coverage < 0.36:
-                continue
-
-            touches = sum(
-                (
-                    component_box.left == 0,
-                    component_box.top == 0,
-                    component_box.right == search.width,
-                    component_box.bottom == search.height,
-                )
-            )
-            if touches >= 2 and component_box.area > source_area * 4:
-                continue
-
-            component_pixels = crop[labels == label]
-            if component_pixels.size == 0:
-                continue
-            background = tuple(
-                int(value) for value in np.median(component_pixels, axis=0)
-            )
-            luminance = self._luminance(background)
-            color_spread = float(np.mean(np.std(component_pixels, axis=0)))
-            if luminance < 178 or color_spread > 42:
-                continue
-            score = (
-                overlap_ratio * 3
-                + containment
-                + min(component_area / source_area, 4) * 0.15
-                + coverage * 0.5
-                - touches * 0.15
-            )
-            candidate = (score, label, component_box, background, luminance)
-            if best is None or candidate[0] > best[0]:
-                best = candidate
-
-        if best is None:
-            return fallback
-        _, _, local_box, background, luminance = best
-        box = _PixelBox(
-            max(0, search.left + local_box.left - 1),
-            max(0, search.top + local_box.top - 1),
-            min(image_width, search.left + local_box.right + 1),
-            min(image_height, search.top + local_box.bottom + 1),
-        )
-        return _Bubble(
-            box=box,
-            detected=True,
-            background=background,
-            luminance=luminance,
+        return self._detect_light_container(
+            pixel_image,
+            gray_image,
+            source_box,
+            search,
+            image_width,
+            image_height,
         )
 
     def _detect_rectangular_panel(
         self,
         pixel_image: Any,
+        gray_image: Any,
         source_box: _PixelBox,
         search: _PixelBox,
         image_width: int,
         image_height: int,
     ) -> _Bubble | None:
         """Find the long dark borders commonly used by narration panels."""
-        gray = cv2.cvtColor(pixel_image, cv2.COLOR_RGB2GRAY)
-        dark = gray < 105
+        dark = gray_image < 105
         source_rows = dark[source_box.top : source_box.bottom]
         if source_rows.size == 0:
             return None
@@ -404,7 +328,7 @@ class RasterRenderer:
             interior.top : interior.bottom,
             interior.left : interior.right,
         ]
-        interior_gray = gray[
+        interior_gray = gray_image[
             interior.top : interior.bottom,
             interior.left : interior.right,
         ]
@@ -423,59 +347,208 @@ class RasterRenderer:
             luminance=luminance,
         )
 
+    def _detect_light_container(
+        self,
+        pixel_image: Any,
+        gray_image: Any,
+        source_box: _PixelBox,
+        search: _PixelBox,
+        image_width: int,
+        image_height: int,
+    ) -> _Bubble:
+        fallback_background = self._sample_background(pixel_image, source_box)
+        fallback = _Bubble(
+            box=self._clamp_box(search, image_width, image_height),
+            detected=False,
+            background=fallback_background,
+            luminance=self._luminance(fallback_background),
+        )
+        crop_gray = gray_image[search.top : search.bottom, search.left : search.right]
+        crop = pixel_image[search.top : search.bottom, search.left : search.right]
+        if crop_gray.size == 0:
+            return fallback
+
+        light_threshold = max(175, min(228, int(np.percentile(crop_gray, 65))))
+        light = (crop_gray >= light_threshold).astype("uint8") * 255
+        scale = min(1.0, 192 / max(light.shape))
+        grid_width = max(1, round(light.shape[1] * scale))
+        grid_height = max(1, round(light.shape[0] * scale))
+        grid_image = Image.fromarray(light, mode="L").resize(
+            (grid_width, grid_height), Image.Resampling.BOX
+        )
+        grid_image = grid_image.filter(ImageFilter.MaxFilter(5)).filter(
+            ImageFilter.MinFilter(5)
+        )
+        grid = np.asarray(grid_image) >= 128
+
+        local_source = _PixelBox(
+            max(0, source_box.left - search.left),
+            max(0, source_box.top - search.top),
+            min(search.width, source_box.right - search.left),
+            min(search.height, source_box.bottom - search.top),
+        )
+        scale_x = grid_width / search.width
+        scale_y = grid_height / search.height
+        grid_source = _PixelBox(
+            max(0, min(grid_width - 1, int(local_source.left * scale_x))),
+            max(0, min(grid_height - 1, int(local_source.top * scale_y))),
+            max(1, min(grid_width, int(np.ceil(local_source.right * scale_x)))),
+            max(1, min(grid_height, int(np.ceil(local_source.bottom * scale_y)))),
+        )
+        seed_rows, seed_columns = np.nonzero(
+            grid[
+                grid_source.top : grid_source.bottom,
+                grid_source.left : grid_source.right,
+            ]
+        )
+        if not len(seed_rows):
+            return fallback
+        center_x = (grid_source.left + grid_source.right) / 2
+        center_y = (grid_source.top + grid_source.bottom) / 2
+        seed_index = min(
+            range(len(seed_rows)),
+            key=lambda index: (
+                grid_source.left + int(seed_columns[index]) - center_x
+            )
+            ** 2
+            + (
+                grid_source.top + int(seed_rows[index]) - center_y
+            )
+            ** 2,
+        )
+        seed = (
+            grid_source.top + int(seed_rows[seed_index]),
+            grid_source.left + int(seed_columns[seed_index]),
+        )
+        queue = deque([seed])
+        visited = {seed}
+        min_row = max_row = seed[0]
+        min_column = max_column = seed[1]
+        while queue:
+            row, column = queue.popleft()
+            min_row, max_row = min(min_row, row), max(max_row, row)
+            min_column, max_column = min(min_column, column), max(max_column, column)
+            for row_offset in (-1, 0, 1):
+                for column_offset in (-1, 0, 1):
+                    if row_offset == 0 and column_offset == 0:
+                        continue
+                    neighbor = (row + row_offset, column + column_offset)
+                    if (
+                        0 <= neighbor[0] < grid_height
+                        and 0 <= neighbor[1] < grid_width
+                        and neighbor not in visited
+                        and grid[neighbor]
+                    ):
+                        visited.add(neighbor)
+                        queue.append(neighbor)
+
+        local_box = _PixelBox(
+            max(0, int(min_column / scale_x)),
+            max(0, int(min_row / scale_y)),
+            min(search.width, int(np.ceil((max_column + 1) / scale_x))),
+            min(search.height, int(np.ceil((max_row + 1) / scale_y))),
+        )
+        containment = self._intersection(local_box, local_source)
+        if containment is None or containment.area / max(1, local_source.area) < 0.65:
+            return fallback
+        coverage = len(visited) / max(
+            1, (max_row - min_row + 1) * (max_column - min_column + 1)
+        )
+        if coverage < 0.3:
+            return fallback
+        touches = sum(
+            (
+                min_column == 0,
+                min_row == 0,
+                max_column == grid_width - 1,
+                max_row == grid_height - 1,
+            )
+        )
+        if touches >= 2 and local_box.area > local_source.area * 4:
+            return fallback
+
+        component_gray = crop_gray[
+            local_box.top : local_box.bottom, local_box.left : local_box.right
+        ]
+        component_pixels = crop[
+            local_box.top : local_box.bottom, local_box.left : local_box.right
+        ]
+        light_pixels = component_pixels[component_gray >= light_threshold]
+        if light_pixels.size == 0:
+            return fallback
+        background = tuple(int(value) for value in np.median(light_pixels, axis=0))
+        luminance = self._luminance(background)
+        color_spread = float(np.mean(np.std(light_pixels, axis=0)))
+        if luminance < 178 or color_spread > 42:
+            return fallback
+        box = _PixelBox(
+            max(0, search.left + local_box.left - 1),
+            max(0, search.top + local_box.top - 1),
+            min(image_width, search.left + local_box.right + 1),
+            min(image_height, search.top + local_box.bottom + 1),
+        )
+        return _Bubble(box=box, detected=True, background=background, luminance=luminance)
+
     def _create_text_mask(
         self,
         pixel_image: Any,
+        gray_image: Any,
         source_box: _PixelBox,
         bubble: _Bubble,
         image_width: int,
         image_height: int,
     ) -> Any:
-        if cv2 is None or np is None or pixel_image is None:
+        if np is None or pixel_image is None or gray_image is None:
             return None
-        mask = np.zeros((image_height, image_width), dtype="uint8")
-        crop = pixel_image[
+        crop_gray = gray_image[
             source_box.top : source_box.bottom,
             source_box.left : source_box.right,
         ]
-        if crop.size == 0:
-            return mask
-        gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        if crop_gray.size == 0:
+            return np.zeros((source_box.height, source_box.width), dtype="uint8")
         if bubble.luminance >= 128:
-            contrast = np.clip(bubble.luminance - gray.astype("float32"), 0, 255)
+            contrast = np.clip(
+                bubble.luminance - crop_gray.astype("float32"), 0, 255
+            )
         else:
-            contrast = np.clip(gray.astype("float32") - bubble.luminance, 0, 255)
+            contrast = np.clip(
+                crop_gray.astype("float32") - bubble.luminance, 0, 255
+            )
         contrast_u8 = contrast.astype("uint8")
-        otsu_threshold, binary = cv2.threshold(
-            contrast_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-        )
-        minimum_contrast = max(18, min(72, int(otsu_threshold)))
+        positive = contrast_u8[contrast_u8 >= 12]
+        if positive.size == 0:
+            return np.zeros_like(contrast_u8)
+        minimum_contrast = max(24, min(96, int(np.percentile(positive, 60))))
         binary = (contrast_u8 >= minimum_contrast).astype("uint8") * 255
 
         coverage = np.count_nonzero(binary) / max(1, binary.size)
         if coverage > 0.48:
-            stricter = min(110, minimum_contrast + 24)
+            stricter = max(
+                minimum_contrast + 18,
+                min(120, int(np.percentile(positive, 78))),
+            )
             binary = (contrast_u8 >= stricter).astype("uint8") * 255
 
-        close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, close_kernel)
         dilation = max(1, min(4, round(min(source_box.width, source_box.height) * 0.018)))
-        dilate_kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (dilation * 2 + 1, dilation * 2 + 1)
+        dilation = max(dilation, self.inpaint_radius)
+        mask_image = Image.fromarray(binary, mode="L")
+        mask_image = mask_image.filter(ImageFilter.MaxFilter(3)).filter(
+            ImageFilter.MinFilter(3)
         )
-        binary = cv2.dilate(binary, dilate_kernel, iterations=1)
-        mask[
-            source_box.top : source_box.bottom,
-            source_box.left : source_box.right,
-        ] = binary
+        mask_image = mask_image.filter(ImageFilter.MaxFilter(dilation * 2 + 1))
+        binary = np.asarray(mask_image).copy()
         if bubble.detected:
-            allowed = np.zeros_like(mask)
-            allowed[
-                bubble.box.top : bubble.box.bottom,
-                bubble.box.left : bubble.box.right,
-            ] = 255
-            mask = cv2.bitwise_and(mask, allowed)
-        return mask
+            allowed = self._intersection(source_box, bubble.box)
+            if allowed is None:
+                binary.fill(0)
+            else:
+                local_allowed = np.zeros_like(binary)
+                local_allowed[
+                    allowed.top - source_box.top : allowed.bottom - source_box.top,
+                    allowed.left - source_box.left : allowed.right - source_box.left,
+                ] = 255
+                binary = np.bitwise_and(binary, local_allowed)
+        return binary
 
     def _clean_image(
         self,
@@ -483,28 +556,22 @@ class RasterRenderer:
         pixel_image: Any,
         plans: list[_RegionPlan],
     ) -> Image.Image:
-        if cv2 is not None and np is not None and pixel_image is not None:
-            combined = np.zeros(pixel_image.shape[:2], dtype="uint8")
-            for plan in plans:
-                if plan.mask is not None:
-                    combined = cv2.bitwise_or(combined, plan.mask)
-            if np.count_nonzero(combined):
-                bgr = cv2.cvtColor(pixel_image, cv2.COLOR_RGB2BGR)
-                cleaned = cv2.inpaint(
-                    bgr,
-                    combined,
-                    float(self.inpaint_radius),
-                    cv2.INPAINT_TELEA,
-                )
-                canvas = Image.fromarray(cv2.cvtColor(cleaned, cv2.COLOR_BGR2RGB))
-            else:
-                canvas = original.copy()
-        else:
-            canvas = original.copy()
-
+        canvas = original.copy()
         draw = ImageDraw.Draw(canvas)
         for plan in plans:
-            if plan.mask_pixels == 0:
+            if plan.mask_pixels > 0 and plan.mask is not None:
+                mask = Image.fromarray(plan.mask, mode="L")
+                replacement = Image.new(
+                    "RGB",
+                    (plan.source_box.width, plan.source_box.height),
+                    plan.bubble.background,
+                )
+                canvas.paste(
+                    replacement,
+                    (plan.source_box.left, plan.source_box.top),
+                    mask,
+                )
+            else:
                 draw.rectangle(
                     (
                         plan.source_box.left,
@@ -714,12 +781,33 @@ class RasterRenderer:
         crop = pixel_image[box.top : box.bottom, box.left : box.right]
         if crop.size == 0:
             return (255, 255, 255)
-        luminance = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        luminance = cls._gray(crop)
         cutoff = np.percentile(luminance, 70)
         samples = crop[luminance >= cutoff]
         if samples.size == 0:
             samples = crop.reshape(-1, 3)
         return tuple(int(value) for value in np.median(samples, axis=0))
+
+    @staticmethod
+    def _gray(pixel_image: Any) -> Any:
+        if np is None or pixel_image is None:
+            return None
+        return np.clip(
+            pixel_image[..., 0].astype("float32") * 0.299
+            + pixel_image[..., 1].astype("float32") * 0.587
+            + pixel_image[..., 2].astype("float32") * 0.114,
+            0,
+            255,
+        ).astype("uint8")
+
+    @staticmethod
+    def _clamp_box(box: _PixelBox, width: int, height: int) -> _PixelBox:
+        return _PixelBox(
+            max(0, min(width - 1, box.left)),
+            max(0, min(height - 1, box.top)),
+            max(1, min(width, box.right)),
+            max(1, min(height, box.bottom)),
+        )
 
     @staticmethod
     def _luminance(color: tuple[int, int, int]) -> float:

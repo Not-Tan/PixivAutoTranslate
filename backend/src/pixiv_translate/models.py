@@ -42,7 +42,7 @@ class TextRegion(BaseModel):
     orientation: Literal["vertical", "horizontal", "unknown"] = "unknown"
     recognition_provider: Literal["mock", "paddleocr", "mangaocr"] = "paddleocr"
     bubble_bbox: BoundingBox | None = None
-    cleanup_mode: Literal["none", "inpaint", "covered"] = "none"
+    cleanup_mode: Literal["none", "inpaint", "masked", "covered"] = "none"
     text_mask_pixels: int | None = Field(default=None, ge=0)
     typeset_font_size: int | None = Field(default=None, gt=0)
 
