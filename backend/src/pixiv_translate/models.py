@@ -40,6 +40,7 @@ class TextRegion(BaseModel):
     translated_text: str
     confidence: float = Field(ge=0, le=1)
     orientation: Literal["vertical", "horizontal", "unknown"] = "unknown"
+    recognition_provider: Literal["mock", "paddleocr", "mangaocr"] = "paddleocr"
 
 
 class PerformanceDiagnostics(BaseModel):
@@ -57,6 +58,13 @@ class PerformanceDiagnostics(BaseModel):
     ocr_recognition_crops: int | None = Field(default=None, ge=0)
     ocr_other_ms: float | None = Field(default=None, ge=0)
     ocr_total_ms: float | None = Field(default=None, ge=0)
+    manga_ocr_model_load_ms: float | None = Field(default=None, ge=0)
+    manga_ocr_inference_ms: float | None = Field(default=None, ge=0)
+    manga_ocr_total_ms: float | None = Field(default=None, ge=0)
+    manga_ocr_selected_blocks: int | None = Field(default=None, ge=0)
+    manga_ocr_refined_blocks: int | None = Field(default=None, ge=0)
+    manga_ocr_fallback_blocks: int | None = Field(default=None, ge=0)
+    manga_ocr_error: str | None = None
     translation_total_ms: float | None = Field(default=None, ge=0)
     ollama_total_ms: float | None = Field(default=None, ge=0)
     ollama_model_load_ms: float | None = Field(default=None, ge=0)
