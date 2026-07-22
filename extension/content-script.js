@@ -69,7 +69,7 @@ class ImageOverlay {
       node.className = "region";
       node.textContent = region.translated_text;
       node.title = region.source_text;
-      const box = region.bbox;
+      const box = region.overlay_bbox || region.source_bbox || region.bbox;
       Object.assign(node.style, {
         left: `${box.x * 100}%`,
         top: `${box.y * 100}%`,
@@ -168,6 +168,8 @@ function logDiagnostics(result) {
     id: region.id,
     source_text: region.source_text,
     source_segments: region.source_segments,
+    source_bbox: region.source_bbox,
+    overlay_bbox: region.overlay_bbox,
     translated_text: region.translated_text,
     confidence: Number(region.confidence || 0).toFixed(4),
     orientation: region.orientation,
