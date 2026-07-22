@@ -2,6 +2,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   backendUrl: "http://127.0.0.1:8000",
   autoTranslate: false,
   showTranslations: true,
+  translationMode: "fast",
 });
 
 const controllers = new Map();
@@ -43,6 +44,13 @@ class ImageOverlay {
           text-shadow: 0 1px 0 white; box-shadow: 0 0 0 1px rgba(17, 24, 39, .16);
         }
         .region.paragraph { text-align: left; }
+        .region.outlined {
+          background: transparent; color: white; border-radius: 0; box-shadow: none;
+          text-shadow:
+            -1px -1px 0 #17171b, 1px -1px 0 #17171b,
+            -1px 1px 0 #17171b, 1px 1px 0 #17171b,
+            0 2px 2px rgba(0, 0, 0, .5);
+        }
         .region-text {
           display: block; box-sizing: border-box; width: 100%; max-width: 100%;
           margin: 0; white-space: normal; text-wrap: wrap;
@@ -127,12 +135,17 @@ class ImageOverlay {
         .replace(/\s+/g, " ")
         .trim();
       node.classList.toggle("paragraph", paragraph.length > 48);
+      node.classList.toggle(
+        "outlined",
+        ["inpainted_outline", "outlined_overlay"].includes(region.cleanup_mode)
+      );
       const textNode = document.createElement("span");
       textNode.className = "region-text";
       textNode.textContent = paragraph;
       node.append(textNode);
       node.title = region.source_text;
-      const box = region.overlay_bbox || region.source_bbox || region.bbox;
+      const box =
+        region.bubble_bbox || region.overlay_bbox || region.source_bbox || region.bbox;
       Object.assign(node.style, {
         left: `${box.x * 100}%`,
         top: `${box.y * 100}%`,
@@ -376,7 +389,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     scanVisible(true);
     sendResponse({ ok: true });
   } else if (message?.type === "PIXIV_AT_SETTINGS_CHANGED") {
+    const modeChanged = globalThis.PixivAutoTranslateMode.changed(
+      settings.translationMode,
+      message.settings?.translationMode ?? settings.translationMode
+    );
     settings = { ...settings, ...message.settings };
+    if (modeChanged) {
+      processedImages = new WeakMap();
+      for (const overlay of [...controllers.values()]) overlay.destroy();
+    }
     controllers.forEach((overlay) => overlay.updatePosition());
     if (settings.autoTranslate) scheduleScan();
     sendResponse({ ok: true });
