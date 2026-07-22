@@ -12,6 +12,7 @@ let scanScheduled = false;
 class ImageOverlay {
   constructor(image) {
     this.image = image;
+    this.rasterObjectUrl = null;
     this.host = document.createElement("div");
     this.host.dataset.pixivAutoTranslate = "overlay";
     this.shadow = this.host.attachShadow({ mode: "closed" });
@@ -19,6 +20,7 @@ class ImageOverlay {
       <style>
         :host { all: initial; position: fixed; z-index: 2147483646; pointer-events: none; }
         .root { position: relative; width: 100%; height: 100%; overflow: hidden; }
+        .raster { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
         .status {
           position: absolute; top: 8px; left: 8px; max-width: calc(100% - 16px);
           padding: 6px 9px; border-radius: 7px; background: rgba(17, 24, 39, .88);
@@ -71,8 +73,36 @@ class ImageOverlay {
     this.status.textContent = `${event.message || event.stage} (${percent}%)`;
   }
 
-  render(result) {
+  async render(result, renderedUrl = null) {
     this.root.querySelectorAll(".region").forEach((node) => node.remove());
+    this.root.querySelector(".raster")?.remove();
+    this.revokeRasterUrl();
+    if (result.rendered_image_available && renderedUrl) {
+      this.status.classList.remove("hidden");
+      this.status.textContent = "Loading cleaned translation...";
+      try {
+        const response = await fetch(renderedUrl, { cache: "no-store" });
+        if (!response.ok) throw new Error(`Rendered image request failed (${response.status}).`);
+        const imageBlob = await response.blob();
+        const raster = document.createElement("img");
+        raster.className = "raster";
+        raster.alt = "Cleaned and typeset translation";
+        this.rasterObjectUrl = URL.createObjectURL(imageBlob);
+        raster.src = this.rasterObjectUrl;
+        await raster.decode();
+        if (!this.host.isConnected) {
+          this.revokeRasterUrl();
+          return;
+        }
+        this.root.prepend(raster);
+        this.status.classList.add("hidden");
+        return;
+      } catch (error) {
+        console.warn("[Pixiv AutoTranslate] Raster display failed; using DOM overlays.", error);
+        this.revokeRasterUrl();
+      }
+    }
+
     for (const region of result.regions || []) {
       const node = document.createElement("div");
       node.className = "region";
@@ -98,6 +128,12 @@ class ImageOverlay {
     requestAnimationFrame(() => this.fitRegions());
   }
 
+  revokeRasterUrl() {
+    if (!this.rasterObjectUrl) return;
+    URL.revokeObjectURL(this.rasterObjectUrl);
+    this.rasterObjectUrl = null;
+  }
+
   fitRegions() {
     for (const node of this.root.querySelectorAll(".region")) {
       const textNode = node.querySelector(".region-text");
@@ -116,6 +152,7 @@ class ImageOverlay {
 
   destroy() {
     this.resizeObserver.disconnect();
+    this.revokeRasterUrl();
     this.host.remove();
     controllers.delete(this.image);
   }
@@ -163,7 +200,8 @@ function watchJob(job, overlay) {
     const event = JSON.parse(message.data);
     const result = event.payload.result;
     logDiagnostics(result);
-    overlay.render(result);
+    const renderedUrl = job.rendered_url ? `${backend}${job.rendered_url}` : null;
+    void overlay.render(result, renderedUrl);
     source.close();
   });
 
@@ -203,6 +241,10 @@ function logDiagnostics(result) {
     confidence: Number(region.confidence || 0).toFixed(4),
     orientation: region.orientation,
     recognition_provider: region.recognition_provider,
+    bubble_bbox: region.bubble_bbox,
+    cleanup_mode: region.cleanup_mode,
+    text_mask_pixels: region.text_mask_pixels,
+    typeset_font_size: region.typeset_font_size,
   }));
   console.groupCollapsed(
     `[Pixiv AutoTranslate] ${regions.length} OCR region(s), ` +
