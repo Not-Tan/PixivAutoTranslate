@@ -1,143 +1,154 @@
-import json
+import asyncio
 import unittest
+from unittest.mock import patch
 
 from pixiv_translate.translators import OllamaTranslator
 
 
 def translator() -> OllamaTranslator:
-    instance = OllamaTranslator(model="test-model")
-    instance._digests["test-model"] = "sha256:test"
+    instance = OllamaTranslator(model="translategemma:4b")
+    instance._digest = "sha256:test"
     return instance
 
 
+def response(content: str, **timings) -> dict:
+    return {"message": {"content": content}, **timings}
+
+
 class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
-    def test_fast_request_is_single_structured_page_request(self) -> None:
+    def test_quality_payload_is_single_user_and_clause_preserving(self) -> None:
         instance = translator()
-        captured = {}
 
-        def post_json(path, payload):
-            captured.update(path=path, payload=payload)
-            return {}
+        payload = instance._quality_payload([(0, "森は危険だ"), (1, "エミリア")])
 
-        instance._post_json = post_json
-        instance._request(["source one", "source two"])
-
-        payload = captured["payload"]
-        self.assertEqual(captured["path"], "/api/chat")
-        self.assertEqual(payload["keep_alive"], "30m")
-        self.assertEqual(payload["options"]["num_ctx"], 2048)
-        self.assertEqual(payload["options"]["num_predict"], 256)
+        self.assertEqual(payload["model"], "translategemma:4b")
         self.assertEqual(len(payload["messages"]), 1)
-        self.assertEqual(payload["format"]["required"], ["t"])
-        self.assertIn('"w":', payload["messages"][0]["content"])
+        self.assertEqual(payload["messages"][0]["role"], "user")
+        prompt = payload["messages"][0]["content"]
+        self.assertIn("\n\n\n[0] 森は危険だ", prompt)
+        self.assertIn("[1] エミリア", prompt)
+        self.assertIn("every clause", prompt)
+        self.assertIn("Do not summarize", prompt)
+        self.assertNotIn("system", payload)
 
-    async def test_prewarm_uses_the_same_fast_chat_context(self) -> None:
+    async def test_complete_marked_output_is_restored_to_input_order(self) -> None:
         instance = translator()
-        captured = {}
-
-        def post_json(path, payload):
-            captured.update(path=path, payload=payload)
-            return {"message": {"content": '{"t":[{"i":0,"t":"ready"}]}'}}
-
-        instance._post_json = post_json
-        instance._refresh_model_digests = lambda: None
-        await instance.prewarm()
-
-        self.assertEqual(captured["path"], "/api/chat")
-        self.assertEqual(captured["payload"]["options"]["num_ctx"], 2048)
-        self.assertEqual(captured["payload"]["options"]["num_predict"], 256)
-
-    async def test_fast_validated_response_is_restored_to_input_order(self) -> None:
-        instance = translator()
-        instance._request = lambda _source: {
-            "message": {
-                "content": json.dumps(
-                    {"t": [{"i": 1, "t": "second"}, {"i": 0, "t": "first"}]}
-                )
-            }
-        }
-        result = await instance.translate(["one", "two"])
-        self.assertEqual(result.texts, ["first", "second"])
-
-    async def test_missing_or_duplicate_fast_region_is_rejected(self) -> None:
-        instance = translator()
-        for content in (
-            '{"t":[{"i":0,"t":"only"}]}',
-            '{"t":[{"i":0,"t":"first"},{"i":0,"t":"duplicate"}]}',
+        with patch.object(
+            instance,
+            "_request",
+            return_value=response("[0] The forest is dangerous.\n[1] Emilia."),
         ):
-            instance._request = lambda _source, value=content: {
-                "message": {"content": value}
-            }
-            with self.assertRaisesRegex(RuntimeError, "every region ID exactly once"):
-                await instance.translate(["one", "two"])
+            output = await instance.translate(["森は危険だ", "エミリア"])
 
-    async def test_quality_uses_official_single_user_template_and_markers(self) -> None:
+        self.assertEqual(output.texts, ["The forest is dangerous.", "Emilia."])
+        self.assertEqual(output.timings.repair_count, 0)
+
+    async def test_omitted_clause_is_repaired_once(self) -> None:
         instance = translator()
-        captured = {}
+        source = "この森は危険で濃い霧も出る"
+        with patch.object(
+            instance,
+            "_request",
+            side_effect=[
+                response("[0] Dangerous."),
+                response("[0] This forest is dangerous, and thick fog also forms."),
+            ],
+        ) as request:
+            output = await instance.translate([source])
 
-        def request(source, mode):
-            captured["payload"] = instance._quality_payload(source)
-            captured["mode"] = mode
-            return {"message": {"content": "[1] second\n[0] first"}}
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(output.timings.repair_count, 1)
+        self.assertIn("thick fog", output.texts[0])
+        self.assertTrue(request.call_args_list[1].args[1])
 
-        instance._request = request
-        result = await instance.translate(["一", "二"], "quality")
+    async def test_japanese_or_tofu_after_repair_fails_clearly(self) -> None:
+        for bad in (
+            "[0] 森 is dangerous",
+            "[0] The □ forest",
+            "[0] The 숲 is dangerous",
+        ):
+            with self.subTest(bad=bad):
+                instance = translator()
+                with patch.object(instance, "_request", return_value=response(bad)):
+                    with self.assertRaisesRegex(RuntimeError, "incomplete|untranslated|non-English"):
+                        await instance.translate(["危険な森"])
 
-        payload = captured["payload"]
-        self.assertEqual(captured["mode"], "quality")
-        self.assertEqual(len(payload["messages"]), 1)
-        self.assertNotIn("format", payload)
-        content = payload["messages"][0]["content"]
-        self.assertTrue(
-            content.startswith(
-                "You are a professional Japanese (ja) to English (en) translator."
-            )
+    async def test_malformed_markers_fail_after_one_repair(self) -> None:
+        instance = translator()
+        with patch.object(
+            instance,
+            "_request",
+            side_effect=[response("The forest."), response("[1] Wrong marker.")],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "every region marker"):
+                await instance.translate(["森"])
+
+    async def test_cache_identity_contains_model_digest(self) -> None:
+        instance = translator()
+        self.assertEqual(
+            await instance.cache_identity(),
+            "translategemma:4b@sha256:test",
         )
-        self.assertIn("Produce only the English translation", content)
-        self.assertIn("Japanese text into English:\n\n\n[0]", content)
-        self.assertEqual(result.texts, ["first", "second"])
-
-    async def test_quality_rejects_missing_or_unmarked_ids(self) -> None:
-        instance = translator()
-        for content in ("translation without marker", "[0] only"):
-            instance._request = lambda _source, _mode, value=content: {
-                "message": {"content": value}
-            }
-            with self.assertRaises(RuntimeError):
-                await instance.translate(["one", "two"], "quality")
-
-    async def test_cache_identity_contains_mode_model_and_digest(self) -> None:
-        instance = translator()
-        identity = await instance.cache_identity("fast")
-        self.assertEqual(identity, "fast:test-model@sha256:test")
 
     async def test_missing_model_has_actionable_pull_command(self) -> None:
-        instance = OllamaTranslator(fast_model="missing-fast", quality_model="quality")
-        instance._get_json = lambda _path: {"models": []}
-        with self.assertRaisesRegex(RuntimeError, "ollama pull missing-fast"):
-            await instance.cache_identity("fast")
+        instance = OllamaTranslator(model="missing-gemma")
+        with patch.object(instance, "_get_json", return_value={"models": []}):
+            with self.assertRaisesRegex(RuntimeError, "ollama pull missing-gemma"):
+                await instance.cache_identity()
 
-    def test_non_loopback_url_is_rejected(self) -> None:
-        with self.assertRaisesRegex(ValueError, "loopback"):
-            OllamaTranslator(model="test-model", base_url="https://example.com")
+    async def test_translation_does_not_mask_an_ollama_provider_error(self) -> None:
+        instance = translator()
+        with patch.object(
+            instance,
+            "_request",
+            side_effect=RuntimeError(
+                'Ollama model "translategemma:4b" is not installed. '
+                "Run: ollama pull translategemma:4b"
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "ollama pull translategemma:4b"):
+                await instance.translate(["森"])
+
+    async def test_prewarm_uses_translate_gemma_context(self) -> None:
+        instance = translator()
+        captured = []
+
+        def fake_post(_path, payload):
+            captured.append(payload)
+            return response("[0] Ready")
+
+        with patch.object(instance, "_post_json", side_effect=fake_post), patch.object(
+            instance, "_refresh_model_digest"
+        ):
+            await instance.prewarm()
+
+        self.assertEqual(captured[0]["options"]["num_ctx"], instance.CONTEXT)
+        self.assertEqual(captured[0]["keep_alive"], "30m")
+        self.assertEqual(captured[0]["model"], "translategemma:4b")
 
     async def test_timings_and_token_throughput_are_exposed(self) -> None:
         instance = translator()
-        instance._request = lambda _source: {
-            "message": {"content": '{"t":[{"i":0,"t":"translated"}]}'},
-            "total_duration": 12_000_000,
-            "load_duration": 2_000_000,
-            "prompt_eval_duration": 3_000_000,
-            "eval_duration": 5_000_000,
-            "prompt_eval_count": 21,
-            "eval_count": 10,
-        }
-        result = await instance.translate(["source"])
-        self.assertEqual(result.timings.ollama_total_ms, 12)
-        self.assertEqual(result.timings.model_load_ms, 2)
-        self.assertEqual(result.timings.prompt_tokens, 21)
-        self.assertEqual(result.timings.output_tokens, 10)
-        self.assertEqual(result.timings.tokens_per_second, 2000)
+        timed = response(
+            "[0] Emilia.",
+            total_duration=2_000_000_000,
+            load_duration=100_000_000,
+            prompt_eval_duration=300_000_000,
+            eval_duration=500_000_000,
+            prompt_eval_count=12,
+            eval_count=10,
+        )
+        with patch.object(instance, "_request", return_value=timed):
+            output = await instance.translate(["エミリア"])
+
+        self.assertEqual(output.timings.ollama_total_ms, 2000)
+        self.assertEqual(output.timings.model_load_ms, 100)
+        self.assertEqual(output.timings.prompt_tokens, 12)
+        self.assertEqual(output.timings.output_tokens, 10)
+        self.assertEqual(output.timings.tokens_per_second, 20)
+
+    def test_non_loopback_url_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            OllamaTranslator(base_url="https://example.com")
 
 
 if __name__ == "__main__":
