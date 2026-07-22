@@ -151,6 +151,8 @@ async def _run_job(
                     "regions": [
                         {
                             "id": region.id,
+                            "source_bbox": region.source_bbox.model_dump(),
+                            "overlay_bbox": region.overlay_bbox.model_dump(),
                             "source_text": region.source_text,
                             "source_segments": region.source_segments,
                             "translated_text": region.translated_text,

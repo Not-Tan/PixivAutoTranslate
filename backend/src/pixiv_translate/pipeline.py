@@ -21,6 +21,9 @@ ProgressCallback = Callable[[JobStage, str, float, dict | None], Awaitable[None]
 
 
 class TranslationPipeline:
+    VERTICAL_OVERLAY_ASPECT_RATIO = 0.55
+    MAX_VERTICAL_OVERLAY_WIDTH = 0.48
+
     def __init__(
         self,
         extractor: TextExtractor | None = None,
@@ -72,7 +75,7 @@ class TranslationPipeline:
                         "text": region.source_text,
                         "confidence": region.confidence,
                         "orientation": region.orientation,
-                        "bbox": region.bbox.model_dump(),
+                        "source_bbox": region.bbox.model_dump(),
                     }
                     for region in raw_regions
                 ],
@@ -84,7 +87,8 @@ class TranslationPipeline:
                         ),
                         "confidence": region.confidence,
                         "orientation": region.orientation,
-                        "bbox": region.bbox.model_dump(),
+                        "source_bbox": region.bbox.model_dump(),
+                        "overlay_bbox": self._overlay_bbox(region).model_dump(),
                     }
                     for region in ordered
                 ],
@@ -107,7 +111,8 @@ class TranslationPipeline:
         result_regions = [
             TextRegion(
                 id=f"region-{index + 1}",
-                bbox=region.bbox,
+                source_bbox=region.bbox,
+                overlay_bbox=self._overlay_bbox(region),
                 source_text=region.source_text,
                 source_segments=list(
                     region.source_segments or (region.source_text,)
@@ -321,6 +326,29 @@ class TranslationPipeline:
     @staticmethod
     def _horizontal_center(region: RecognizedRegion) -> float:
         return region.bbox.x + region.bbox.width / 2
+
+    @classmethod
+    def _overlay_bbox(cls, region: RecognizedRegion) -> BoundingBox:
+        source = region.bbox
+        if region.orientation != "vertical":
+            return source.model_copy()
+
+        target_width = max(
+            source.width,
+            min(
+                cls.MAX_VERTICAL_OVERLAY_WIDTH,
+                source.height * cls.VERTICAL_OVERLAY_ASPECT_RATIO,
+            ),
+        )
+        target_width = min(1.0, target_width)
+        centered_left = source.x + source.width / 2 - target_width / 2
+        left = min(max(0.0, centered_left), 1.0 - target_width)
+        return BoundingBox(
+            x=left,
+            y=source.y,
+            width=target_width,
+            height=source.height,
+        )
 
     @staticmethod
     def _japanese_reading_order(regions: list[RecognizedRegion]) -> list[RecognizedRegion]:

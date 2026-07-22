@@ -33,7 +33,8 @@ class BoundingBox(BaseModel):
 
 class TextRegion(BaseModel):
     id: str
-    bbox: BoundingBox
+    source_bbox: BoundingBox
+    overlay_bbox: BoundingBox
     source_text: str
     source_segments: list[str] = Field(default_factory=list)
     translated_text: str
