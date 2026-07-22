@@ -1,18 +1,16 @@
-import "./translation-mode.js";
-
 const DEFAULT_SETTINGS = Object.freeze({
   backendUrl: "http://127.0.0.1:8000",
   autoTranslate: false,
   showTranslations: true,
-  translationMode: "fast",
 });
-const PROTOCOL_VERSION = 2;
+const PROTOCOL_VERSION = 3;
 const PROTOCOL_MISMATCH_MESSAGE =
-  "Extension/backend protocol mismatch. Restart the backend, reload extension 0.3.0, and fully refresh this Pixiv tab.";
+  "Extension/backend protocol mismatch. Restart the backend, reload extension 0.4.0, and fully refresh this Pixiv tab.";
 
 chrome.runtime.onInstalled.addListener(async () => {
   const current = await chrome.storage.local.get(DEFAULT_SETTINGS);
   await chrome.storage.local.set(current);
+  await chrome.storage.local.remove("translationMode");
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -33,7 +31,7 @@ async function submitImage(imageUrl) {
     throw new Error("Only HTTPS images from the Pixiv image CDN are accepted.");
   }
 
-  const { backendUrl, translationMode } = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  const { backendUrl } = await chrome.storage.local.get(DEFAULT_SETTINGS);
   const backend = normalizeBackendUrl(backendUrl);
 
   const downloadStarted = performance.now();
@@ -50,7 +48,6 @@ async function submitImage(imageUrl) {
   const endpoint = new URL("/v1/jobs", `${backend}/`);
   endpoint.searchParams.set("source_url", url.href);
   endpoint.searchParams.set("download_ms", downloadMs.toFixed(3));
-  globalThis.PixivAutoTranslateMode.applyToEndpoint(endpoint, translationMode);
 
   const jobResponse = await fetch(endpoint.href, {
     method: "POST",
