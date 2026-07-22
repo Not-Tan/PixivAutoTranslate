@@ -5,6 +5,35 @@ from pixiv_translate.translators import OllamaTranslator
 
 
 class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
+    def test_chat_request_keeps_model_loaded_for_thirty_minutes(self) -> None:
+        translator = OllamaTranslator(model="test-model")
+        captured = {}
+
+        def post_json(path, payload):
+            captured.update(path=path, payload=payload)
+            return {}
+
+        translator._post_json = post_json
+        translator._request(["source"])
+
+        self.assertEqual(captured["path"], "/api/chat")
+        self.assertEqual(captured["payload"]["keep_alive"], "30m")
+
+    async def test_prewarm_sends_an_empty_generate_request(self) -> None:
+        translator = OllamaTranslator(model="test-model", keep_alive="45m")
+        captured = {}
+
+        def post_json(path, payload):
+            captured.update(path=path, payload=payload)
+            return {}
+
+        translator._post_json = post_json
+        await translator.prewarm()
+
+        self.assertEqual(captured["path"], "/api/generate")
+        self.assertEqual(captured["payload"]["prompt"], "")
+        self.assertEqual(captured["payload"]["keep_alive"], "45m")
+
     async def test_validated_response_is_restored_to_input_order(self) -> None:
         translator = OllamaTranslator(model="test-model")
         translator._request = lambda _source: {
