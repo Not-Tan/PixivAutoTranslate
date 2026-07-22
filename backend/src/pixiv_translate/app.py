@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
@@ -33,6 +34,7 @@ app.add_middleware(
 store = JobStore()
 pipeline = build_pipeline(settings)
 active_tasks: set[asyncio.Task] = set()
+diagnostics_logger = logging.getLogger("uvicorn.error")
 
 
 @app.get("/health")
@@ -48,6 +50,7 @@ async def health() -> dict[str, str]:
 async def create_job(
     request: Request,
     source_url: str | None = Query(default=None, max_length=4096),
+    download_ms: float | None = Query(default=None, ge=0, le=600_000),
 ) -> JobAccepted:
     content_type = request.headers.get("content-type", "")
     if not (content_type.startswith("image/") or content_type == "application/octet-stream"):
@@ -60,7 +63,9 @@ async def create_job(
         raise HTTPException(status_code=413, detail="Image exceeds the configured size limit.")
 
     job = store.create()
-    task = asyncio.create_task(_run_job(job.id, image_bytes, source_url))
+    task = asyncio.create_task(
+        _run_job(job.id, image_bytes, source_url, download_ms)
+    )
     active_tasks.add(task)
     task.add_done_callback(active_tasks.discard)
     return JobAccepted(
@@ -108,16 +113,55 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
     )
 
 
-async def _run_job(job_id: str, image_bytes: bytes, source_url: str | None) -> None:
+async def _run_job(
+    job_id: str,
+    image_bytes: bytes,
+    source_url: str | None,
+    download_ms: float | None,
+) -> None:
     async def progress(stage: JobStage, message: str, value: float, payload: dict | None) -> None:
         store.add_event(job_id, stage, message, value, payload)
+        if stage == JobStage.RECOGNIZING and payload is not None:
+            diagnostics_logger.info(
+                "PIXIV_AT_OCR %s",
+                json.dumps(
+                    {"job_id": job_id, **payload},
+                    ensure_ascii=False,
+                ),
+            )
 
     try:
-        result = await pipeline.process(image_bytes, source_url, progress)
+        result = await pipeline.process(
+            image_bytes,
+            source_url,
+            progress,
+            image_download_ms=download_ms,
+        )
         job = store.get(job_id)
         if job is None:
             return
         job.result = result
+        diagnostics_logger.info(
+            "PIXIV_AT_DIAGNOSTICS %s",
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "source_url": result.source_url,
+                    "timings_ms": result.diagnostics.model_dump(exclude_none=True),
+                    "regions": [
+                        {
+                            "id": region.id,
+                            "source_text": region.source_text,
+                            "translated_text": region.translated_text,
+                            "confidence": round(region.confidence, 4),
+                            "orientation": region.orientation,
+                        }
+                        for region in result.regions
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
         store.add_event(
             job_id,
             JobStage.COMPLETED,

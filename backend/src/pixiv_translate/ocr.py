@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Literal, Protocol
 
 from PIL import Image
@@ -24,22 +26,80 @@ class RecognizedRegion:
     orientation: Orientation = "unknown"
 
 
+@dataclass
+class OcrTimings:
+    model_load_ms: float = 0.0
+    detection_ms: float | None = None
+    recognition_ms: float | None = None
+    other_ms: float = 0.0
+    total_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class OcrExtraction:
+    regions: list[RecognizedRegion]
+    timings: OcrTimings
+
+
 class TextExtractor(Protocol):
-    async def extract(self, image: Image.Image) -> list[RecognizedRegion]: ...
+    async def extract(self, image: Image.Image) -> OcrExtraction: ...
 
 
 class MockTextExtractor:
     """Returns one visible region while a real OCR provider is not configured."""
 
-    async def extract(self, image: Image.Image) -> list[RecognizedRegion]:
-        return [
-            RecognizedRegion(
-                bbox=BoundingBox(x=0.18, y=0.16, width=0.64, height=0.20),
-                source_text="\u30c7\u30e2\u30c6\u30ad\u30b9\u30c8",
-                confidence=0.99,
-                orientation="vertical",
-            )
-        ]
+    async def extract(self, image: Image.Image) -> OcrExtraction:
+        return OcrExtraction(
+            regions=[
+                RecognizedRegion(
+                    bbox=BoundingBox(x=0.18, y=0.16, width=0.64, height=0.20),
+                    source_text="\u30c7\u30e2\u30c6\u30ad\u30b9\u30c8",
+                    confidence=0.99,
+                    orientation="vertical",
+                )
+            ],
+            timings=OcrTimings(),
+        )
+
+
+_active_ocr_timings: contextvars.ContextVar[OcrTimings | None] = contextvars.ContextVar(
+    "active_ocr_timings", default=None
+)
+
+
+class _TimedModel:
+    """Measure a PaddleX model iterator while preserving the wrapped interface."""
+
+    def __init__(self, model, timing_field: str) -> None:
+        self._model = model
+        self._timing_field = timing_field
+
+    def __getattr__(self, name: str):
+        return getattr(self._model, name)
+
+    def __call__(self, *args, **kwargs):
+        timings = _active_ocr_timings.get()
+        if timings is None:
+            return self._model(*args, **kwargs)
+
+        started = perf_counter()
+        try:
+            values = self._model(*args, **kwargs)
+        except Exception:
+            self._record(timings, perf_counter() - started)
+            raise
+
+        def measured_values():
+            try:
+                yield from values
+            finally:
+                self._record(timings, perf_counter() - started)
+
+        return measured_values()
+
+    def _record(self, timings: OcrTimings, elapsed_seconds: float) -> None:
+        current = getattr(timings, self._timing_field) or 0.0
+        setattr(timings, self._timing_field, current + elapsed_seconds * 1000)
 
 
 class PaddleOcrExtractor:
@@ -51,10 +111,12 @@ class PaddleOcrExtractor:
         self._engine = None
         self._engine_lock = threading.Lock()
 
-    async def extract(self, image: Image.Image) -> list[RecognizedRegion]:
+    async def extract(self, image: Image.Image) -> OcrExtraction:
         return await asyncio.to_thread(self._extract_sync, image.copy())
 
-    def _extract_sync(self, image: Image.Image) -> list[RecognizedRegion]:
+    def _extract_sync(self, image: Image.Image) -> OcrExtraction:
+        total_started = perf_counter()
+        timings = OcrTimings()
         try:
             import numpy as np
         except ImportError as exc:
@@ -62,10 +124,28 @@ class PaddleOcrExtractor:
                 "PaddleOCR dependencies are missing. Install the backend with the local-ocr extra."
             ) from exc
 
+        engine_was_loaded = self._engine is not None
+        model_load_started = perf_counter()
         engine = self._get_engine()
-        results = engine.predict(np.asarray(image.convert("RGB")))
+        if not engine_was_loaded:
+            timings.model_load_ms = (perf_counter() - model_load_started) * 1000
+
+        token = _active_ocr_timings.set(timings)
+        try:
+            results = engine.predict(np.asarray(image.convert("RGB")))
+        finally:
+            _active_ocr_timings.reset(token)
+
         payloads = [self._json_payload(result) for result in results]
-        return self.parse_payloads(payloads, image.size)
+        regions = self.parse_payloads(payloads, image.size)
+        timings.total_ms = (perf_counter() - total_started) * 1000
+        measured_ms = (
+            timings.model_load_ms
+            + (timings.detection_ms or 0.0)
+            + (timings.recognition_ms or 0.0)
+        )
+        timings.other_ms = max(0.0, timings.total_ms - measured_ms)
+        return OcrExtraction(regions=regions, timings=timings)
 
     def _get_engine(self):
         if self._engine is not None:
@@ -91,7 +171,29 @@ class PaddleOcrExtractor:
                 device=self.device,
                 engine="onnxruntime",
             )
+            self._instrument_stage_models(self._engine)
             return self._engine
+
+    @staticmethod
+    def _instrument_stage_models(engine) -> bool:
+        """Wrap PaddleX's internal detector/recognizer when the installed API exposes them."""
+        paddlex_pipeline = getattr(engine, "paddlex_pipeline", None)
+        if paddlex_pipeline is None:
+            return False
+        pipeline = getattr(paddlex_pipeline, "_pipeline", paddlex_pipeline)
+        if not hasattr(pipeline, "text_det_model") or not hasattr(
+            pipeline, "text_rec_model"
+        ):
+            return False
+        if not isinstance(pipeline.text_det_model, _TimedModel):
+            pipeline.text_det_model = _TimedModel(
+                pipeline.text_det_model, "detection_ms"
+            )
+        if not isinstance(pipeline.text_rec_model, _TimedModel):
+            pipeline.text_rec_model = _TimedModel(
+                pipeline.text_rec_model, "recognition_ms"
+            )
+        return True
 
     @staticmethod
     def _json_payload(result) -> Mapping:
