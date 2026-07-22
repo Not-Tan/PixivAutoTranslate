@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
+
+from .protocol import PROTOCOL_VERSION
 
 
 class JobStage(StrEnum):
@@ -105,6 +108,7 @@ class JobEvent(BaseModel):
 
 
 class JobAccepted(BaseModel):
+    protocol_version: Literal[2] = PROTOCOL_VERSION
     id: str
     status_url: str
     events_url: str
@@ -112,7 +116,12 @@ class JobAccepted(BaseModel):
 
 
 class JobSnapshot(BaseModel):
+    protocol_version: Literal[2] = PROTOCOL_VERSION
     id: str
     stage: JobStage
+    message: str
+    progress: float = Field(ge=0, le=1)
+    revision: int = Field(ge=1)
+    updated_at: datetime
     result: TranslationResult | None = None
     error: str | None = None
