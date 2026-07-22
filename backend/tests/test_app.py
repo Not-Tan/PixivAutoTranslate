@@ -41,7 +41,7 @@ class FakeRenderedPipeline:
         self.calls = 0
 
     async def cache_identity(self):
-        return "translategemma:4b@fake-digest"
+        return "translategemma:12b-it-q4_K_M@fake-digest"
 
     async def prewarm(self) -> dict[str, str]:
         return {"ocr": "ready", "manga_ocr": "disabled", "translator": "ready"}
@@ -61,7 +61,7 @@ class FakeRenderedPipeline:
             {"cache_hit": False},
         )
         result = completed_result(source_url)
-        result.translation_model = "translategemma:4b"
+        result.translation_model = "translategemma:12b-it-q4_K_M"
         result.diagnostics.image_download_ms = image_download_ms
         return result
 
@@ -126,6 +126,8 @@ class AppApiTest(unittest.TestCase):
         self.assertEqual(payload["protocol_version"], 3)
         self.assertIn("ocr_recognition_model", payload)
         self.assertIn("translation_model", payload)
+        self.assertGreater(payload["glossary_terms"], 0)
+        self.assertIn("glossary_digest", payload)
         self.assertNotIn("translation_modes", payload)
 
     def test_submit_poll_and_fetch_png_then_repeat_as_cache_hit(self) -> None:
@@ -205,7 +207,7 @@ class AppApiTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertNotIn("translation_mode", snapshot["result"])
         self.assertEqual(
-            snapshot["result"]["translation_model"], "translategemma:4b"
+            snapshot["result"]["translation_model"], "translategemma:12b-it-q4_K_M"
         )
 
     def test_legacy_fast_request_has_actionable_reload_error(self) -> None:
@@ -217,7 +219,7 @@ class AppApiTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 409)
         self.assertIn("removed", response.json()["detail"])
-        self.assertIn("0.4.0", response.json()["detail"])
+        self.assertIn("0.4.1", response.json()["detail"])
 
 
 class RenderedImageEndpointTest(unittest.IsolatedAsyncioTestCase):
