@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import multiprocessing
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -11,15 +13,14 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from .models import BoundingBox, TextRegion
+from .inpainting_worker import telea_inpaint
 
 try:
     import numpy as np
 except ImportError:  # pragma: no cover - exercised by the Pillow fallback
     np = None
 
-# Kept as a compatibility export for older callers. Raster cleanup deliberately
-# avoids OpenCV because its native worker pool can terminate the backend when it
-# is mixed with PaddleOCR's runtime on Windows.
+# Kept as a compatibility export. OpenCV is imported only in an isolated child.
 cv2 = None
 
 
@@ -76,6 +77,13 @@ class _Bubble:
     luminance: float
 
 
+@dataclass(frozen=True)
+class _TextStyle:
+    fill: tuple[int, int, int]
+    stroke: tuple[int, int, int]
+    outlined: bool
+
+
 @dataclass
 class _RegionPlan:
     region: TextRegion
@@ -84,6 +92,42 @@ class _RegionPlan:
     bubble: _Bubble
     mask: Any
     mask_pixels: int
+    style: _TextStyle
+    inpainted: bool = False
+
+
+class _TeleaInpaintWorker:
+    """Single disposable subprocess for bounded native cleanup."""
+
+    def __init__(self, timeout_seconds: float = 2.0) -> None:
+        self.timeout_seconds = timeout_seconds
+        self._executor: ProcessPoolExecutor | None = None
+
+    def inpaint(self, pixels: Any, mask: Any, radius: int) -> Any:
+        if np is None:
+            raise RuntimeError("NumPy is required for inpainting.")
+        height, width = mask.shape
+        if self._executor is None:
+            self._executor = ProcessPoolExecutor(
+                max_workers=1,
+                mp_context=multiprocessing.get_context("spawn"),
+            )
+        future = self._executor.submit(
+            telea_inpaint,
+            pixels.astype("uint8", copy=False).tobytes(),
+            mask.astype("uint8", copy=False).tobytes(),
+            width,
+            height,
+            radius,
+        )
+        try:
+            output = future.result(timeout=self.timeout_seconds)
+        except Exception:
+            future.cancel()
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
+            raise
+        return np.frombuffer(output, dtype="uint8").reshape((height, width, 3)).copy()
 
 
 class RasterRenderer:
@@ -95,6 +139,8 @@ class RasterRenderer:
         inpaint_radius: int = 3,
         min_font_size: int = 7,
         max_font_size: int = 72,
+        inpaint_worker: Any | None = None,
+        cleanup_timeout_seconds: float = 2.0,
     ) -> None:
         if not 1 <= inpaint_radius <= 15:
             raise ValueError("inpaint_radius must be between 1 and 15.")
@@ -102,6 +148,9 @@ class RasterRenderer:
         self.inpaint_radius = inpaint_radius
         self.min_font_size = min_font_size
         self.max_font_size = max_font_size
+        self._inpaint_worker = inpaint_worker or _TeleaInpaintWorker(
+            cleanup_timeout_seconds
+        )
         self._font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 
     def render(
@@ -134,24 +183,44 @@ class RasterRenderer:
             bubble_detection_ms += (perf_counter() - started) * 1000
 
             started = perf_counter()
-            mask = self._create_text_mask(
-                pixel_image,
-                gray_image,
-                source_box,
-                bubble,
-                width,
-                height,
+            mask = (
+                self._create_text_mask(
+                    pixel_image,
+                    gray_image,
+                    source_box,
+                    bubble,
+                    width,
+                    height,
+                )
+                if bubble.detected
+                else self._create_outlined_text_mask(pixel_image, source_box)
             )
             mask_pixels = int(np.count_nonzero(mask)) if mask is not None else 0
+            if not bubble.detected and not self._mask_is_safe(
+                mask_pixels, source_box, width, height
+            ):
+                mask = None
+                mask_pixels = 0
             text_mask_ms += (perf_counter() - started) * 1000
+            typeset_box = (
+                bubble.box
+                if bubble.detected
+                else self._compact_typeset_box(
+                    source_box,
+                    overlay_box,
+                    width,
+                    height,
+                )
+            )
             plans.append(
                 _RegionPlan(
                     region=region,
                     source_box=source_box,
-                    typeset_box=bubble.box if bubble.detected else overlay_box,
+                    typeset_box=typeset_box,
                     bubble=bubble,
                     mask=mask,
                     mask_pixels=mask_pixels,
+                    style=self._detect_text_style(pixel_image, source_box, bubble.detected),
                 )
             )
 
@@ -162,13 +231,11 @@ class RasterRenderer:
         typesetting_started = perf_counter()
         updated_regions: list[TextRegion] = []
         for plan in plans:
-            if not plan.bubble.detected:
-                self._draw_fallback_cover(canvas, plan.typeset_box)
             font_size = self._draw_translation(
                 canvas,
                 plan.typeset_box,
                 plan.region.translated_text,
-                plan.bubble.detected,
+                plan.style,
             )
             updated_regions.append(
                 plan.region.model_copy(
@@ -179,7 +246,11 @@ class RasterRenderer:
                         "cleanup_mode": (
                             "masked"
                             if plan.bubble.detected and plan.mask_pixels > 0
-                            else "covered"
+                            else "inpainted_outline"
+                            if plan.inpainted
+                            else "outlined_overlay"
+                            if not plan.bubble.detected
+                            else "none"
                         ),
                         "text_mask_pixels": plan.mask_pixels,
                         "typeset_font_size": font_size,
@@ -190,7 +261,10 @@ class RasterRenderer:
 
         encoding_started = perf_counter()
         output = BytesIO()
-        canvas.save(output, format="PNG", optimize=True)
+        # Pillow's exhaustive PNG optimizer can dominate the entire rendering
+        # budget on full-resolution Pixiv pages. Low compression is much faster
+        # and the artifact remains local and short-lived in the browser.
+        canvas.save(output, format="PNG", compress_level=1)
         image_bytes = output.getvalue()
         encoding_ms = (perf_counter() - encoding_started) * 1000
 
@@ -332,6 +406,8 @@ class RasterRenderer:
             interior.top : interior.bottom,
             interior.left : interior.right,
         ]
+        if not self._container_statistics_are_safe(pixels, interior_gray):
+            return None
         light_pixels = pixels[interior_gray >= 175]
         light_ratio = light_pixels.shape[0] / max(1, interior.area)
         if light_ratio < 0.42 or light_pixels.size == 0:
@@ -464,7 +540,11 @@ class RasterRenderer:
                 max_row == grid_height - 1,
             )
         )
-        if touches >= 2 and local_box.area > local_source.area * 4:
+        # A threshold component reaching two search/image boundaries is usually
+        # pale artwork, sky, skin, or hair leaking around free-floating text.
+        # A genuine clipped bubble is safer as an outlined overlay than as a
+        # false cleanup region.
+        if touches >= 2:
             return fallback
 
         component_gray = crop_gray[
@@ -473,8 +553,15 @@ class RasterRenderer:
         component_pixels = crop[
             local_box.top : local_box.bottom, local_box.left : local_box.right
         ]
+        if not self._container_statistics_are_safe(component_pixels, component_gray):
+            return fallback
         light_pixels = component_pixels[component_gray >= light_threshold]
-        if light_pixels.size == 0:
+        light_ratio = light_pixels.shape[0] / max(1, local_box.area)
+        # Connected white manga glyphs (and pale hair/skin behind them) can
+        # resemble a light component after morphological closing. A real
+        # bubble/panel interior is predominantly light throughout its bounding
+        # area; outlined text floating over artwork is not.
+        if light_pixels.size == 0 or light_ratio < 0.58:
             return fallback
         background = tuple(int(value) for value in np.median(light_pixels, axis=0))
         luminance = self._luminance(background)
@@ -550,6 +637,146 @@ class RasterRenderer:
                 binary = np.bitwise_and(binary, local_allowed)
         return binary
 
+    def _create_outlined_text_mask(
+        self,
+        pixel_image: Any,
+        source_box: _PixelBox,
+    ) -> Any:
+        """Mask white glyph cores together with their local dark/colored stroke."""
+        if np is None or pixel_image is None:
+            return None
+        crop = pixel_image[
+            source_box.top : source_box.bottom,
+            source_box.left : source_box.right,
+        ]
+        if crop.size == 0:
+            return None
+        maximum = crop.max(axis=2)
+        minimum = crop.min(axis=2)
+        chroma = maximum - minimum
+        core = (maximum >= 205) & (chroma <= 72)
+        radius = max(
+            3,
+            min(9, round(min(source_box.width, source_box.height) * 0.055) * 2 + 1),
+        )
+        if radius % 2 == 0:
+            radius += 1
+        dilated_core = np.asarray(
+            Image.fromarray(core.astype("uint8") * 255, mode="L").filter(
+                ImageFilter.MaxFilter(radius)
+            )
+        ) > 0
+        outline = dilated_core & ~core & ((maximum <= 150) | (chroma >= 65))
+        binary = (core | outline).astype("uint8") * 255
+        binary = np.asarray(
+            Image.fromarray(binary, mode="L")
+            .filter(ImageFilter.MaxFilter(3))
+            .filter(ImageFilter.MinFilter(3))
+            .filter(ImageFilter.MaxFilter(max(3, self.inpaint_radius * 2 + 1)))
+        ).copy()
+        return binary
+
+    @staticmethod
+    def _mask_is_safe(
+        mask_pixels: int,
+        source_box: _PixelBox,
+        image_width: int,
+        image_height: int,
+    ) -> bool:
+        if mask_pixels < 8:
+            return False
+        return (
+            mask_pixels <= source_box.area * 0.38
+            and mask_pixels <= image_width * image_height * 0.08
+        )
+
+    @classmethod
+    def _compact_typeset_box(
+        cls,
+        source_box: _PixelBox,
+        overlay_box: _PixelBox,
+        image_width: int,
+        image_height: int,
+    ) -> _PixelBox:
+        max_height = max(1, round(image_height * 0.58))
+        max_width = max(1, round(image_width * 0.30))
+        width = min(
+            max_width,
+            max(source_box.width + round(image_width * 0.035), min(overlay_box.width, max_width)),
+        )
+        height = min(
+            max_height,
+            max(source_box.height, min(overlay_box.height, max_height)),
+        )
+        max_area = image_width * image_height * 0.18
+        if width * height > max_area:
+            height = max(1, min(height, int(max_area / max(1, width))))
+
+        source_center_x = (source_box.left + source_box.right) / 2
+        if source_center_x <= image_width / 2:
+            left = max(0, min(source_box.left, overlay_box.left))
+        else:
+            left = min(image_width - width, max(source_box.right, overlay_box.right) - width)
+        source_center_y = (source_box.top + source_box.bottom) / 2
+        top = round(source_center_y - height / 2)
+        top = max(0, min(image_height - height, top))
+        return _PixelBox(left, top, left + width, top + height)
+
+    @classmethod
+    def _detect_text_style(
+        cls,
+        pixel_image: Any,
+        source_box: _PixelBox,
+        detected_bubble: bool,
+    ) -> _TextStyle:
+        if detected_bubble or np is None or pixel_image is None:
+            return _TextStyle((20, 20, 24), (255, 255, 255), False)
+        crop = pixel_image[
+            source_box.top : source_box.bottom,
+            source_box.left : source_box.right,
+        ]
+        if crop.size == 0:
+            return _TextStyle((255, 255, 255), (24, 24, 28), True)
+        maximum = crop.max(axis=2)
+        minimum = crop.min(axis=2)
+        chroma = maximum - minimum
+        colored = crop[(chroma >= 55) & (maximum >= 70) & (maximum <= 230)]
+        dark = crop[maximum <= 105]
+        if colored.shape[0] >= max(8, dark.shape[0] * 0.18):
+            stroke = tuple(int(value) for value in np.median(colored, axis=0))
+        elif dark.size:
+            stroke = tuple(int(value) for value in np.median(dark, axis=0))
+        else:
+            stroke = (24, 24, 28)
+        return _TextStyle((255, 255, 255), stroke, True)
+
+    @staticmethod
+    def _container_statistics_are_safe(pixels: Any, gray: Any) -> bool:
+        """Reject bright but textured/saturated artwork masquerading as a bubble."""
+        if np is None or pixels is None or gray is None or gray.size < 16:
+            return False
+        maximum = pixels.max(axis=2).astype("float32")
+        minimum = pixels.min(axis=2).astype("float32")
+        saturation = np.divide(
+            maximum - minimum,
+            maximum,
+            out=np.zeros_like(maximum),
+            where=maximum > 0,
+        )
+        light_values = gray[gray >= np.percentile(gray, 55)]
+        if light_values.size < 8:
+            return False
+        vertical_edges = np.abs(np.diff(gray.astype("int16"), axis=0)) >= 32
+        horizontal_edges = np.abs(np.diff(gray.astype("int16"), axis=1)) >= 32
+        edge_density = (
+            np.count_nonzero(vertical_edges) + np.count_nonzero(horizontal_edges)
+        ) / max(1, vertical_edges.size + horizontal_edges.size)
+        return (
+            float(np.median(saturation)) <= 0.20
+            and float(np.std(light_values)) <= 31
+            and edge_density <= 0.19
+        )
+
     def _clean_image(
         self,
         original: Image.Image,
@@ -557,9 +784,38 @@ class RasterRenderer:
         plans: list[_RegionPlan],
     ) -> Image.Image:
         canvas = original.copy()
-        draw = ImageDraw.Draw(canvas)
+        if np is not None and pixel_image is not None:
+            full_mask = np.zeros(pixel_image.shape[:2], dtype="uint8")
+            outlined_plans: list[_RegionPlan] = []
+            for plan in plans:
+                if plan.bubble.detected or plan.mask_pixels <= 0 or plan.mask is None:
+                    continue
+                local = full_mask[
+                    plan.source_box.top : plan.source_box.bottom,
+                    plan.source_box.left : plan.source_box.right,
+                ]
+                np.maximum(local, plan.mask, out=local)
+                outlined_plans.append(plan)
+            if outlined_plans and np.count_nonzero(full_mask):
+                try:
+                    cleaned = self._inpaint_worker.inpaint(
+                        pixel_image,
+                        full_mask,
+                        self.inpaint_radius,
+                    )
+                    if cleaned.shape != pixel_image.shape:
+                        raise RuntimeError("Inpaint worker returned the wrong image shape.")
+                    cleaned[full_mask == 0] = pixel_image[full_mask == 0]
+                    canvas = Image.fromarray(cleaned.astype("uint8"), mode="RGB")
+                    for plan in outlined_plans:
+                        plan.inpainted = True
+                except Exception:
+                    # The source artwork is the safe fallback. Typesetting still
+                    # proceeds as an outlined, non-opaque overlay.
+                    canvas = original.copy()
+
         for plan in plans:
-            if plan.mask_pixels > 0 and plan.mask is not None:
+            if plan.bubble.detected and plan.mask_pixels > 0 and plan.mask is not None:
                 mask = Image.fromarray(plan.mask, mode="L")
                 replacement = Image.new(
                     "RGB",
@@ -571,38 +827,14 @@ class RasterRenderer:
                     (plan.source_box.left, plan.source_box.top),
                     mask,
                 )
-            else:
-                draw.rectangle(
-                    (
-                        plan.source_box.left,
-                        plan.source_box.top,
-                        plan.source_box.right,
-                        plan.source_box.bottom,
-                    ),
-                    fill=plan.bubble.background,
-                )
         return canvas
-
-    @staticmethod
-    def _draw_fallback_cover(canvas: Image.Image, box: _PixelBox) -> None:
-        overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        radius = max(3, min(14, round(min(box.width, box.height) * 0.06)))
-        draw.rounded_rectangle(
-            (box.left, box.top, box.right, box.bottom),
-            radius=radius,
-            fill=(255, 255, 255, 235),
-            outline=(35, 35, 35, 45),
-            width=1,
-        )
-        canvas.paste(Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB"))
 
     def _draw_translation(
         self,
         canvas: Image.Image,
         box: _PixelBox,
         text: str,
-        detected_bubble: bool,
+        style: _TextStyle,
     ) -> int:
         paragraph = " ".join(str(text).split())
         if not paragraph:
@@ -631,9 +863,9 @@ class RasterRenderer:
                 (left, top + index * (line_height + spacing)),
                 line,
                 font=font,
-                fill=(20, 20, 24),
-                stroke_width=0 if detected_bubble else 1,
-                stroke_fill=(255, 255, 255),
+                fill=style.fill,
+                stroke_width=(max(1, round(font_size * 0.11)) if style.outlined else 0),
+                stroke_fill=style.stroke,
             )
         return font_size
 
