@@ -13,6 +13,7 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
             model_cache_dir=settings.model_cache_dir,
             detection_max_side=settings.ocr_detection_max_side,
             recognition_batch_size=settings.ocr_recognition_batch_size,
+            recognition_model=settings.ocr_recognition_model,
         )
     else:
         extractor = MockTextExtractor()
@@ -29,8 +30,7 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
 
     if settings.translator_provider == "ollama":
         translator = OllamaTranslator(
-            fast_model=settings.ollama_fast_model,
-            quality_model=settings.ollama_quality_model,
+            model=settings.ollama_model,
             target_language=settings.target_language,
             base_url=settings.ollama_url,
             timeout_seconds=settings.ollama_timeout_seconds,
