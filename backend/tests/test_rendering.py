@@ -5,13 +5,14 @@ from PIL import Image, ImageDraw
 import numpy as np
 
 from pixiv_translate.models import BoundingBox, TextRegion
-from pixiv_translate.rendering import RasterRenderer
+from pixiv_translate.rendering import RasterRenderer, _PixelBox
 
 
 def region_for(
     source: BoundingBox,
     overlay: BoundingBox,
     translation: str,
+    segments: list[BoundingBox] | None = None,
 ) -> TextRegion:
     return TextRegion(
         id="region-1",
@@ -19,6 +20,7 @@ def region_for(
         overlay_bbox=overlay,
         source_text="source",
         source_segments=["source"],
+        source_segment_bboxes=segments or [source],
         translated_text=translation,
         confidence=0.9,
         orientation="vertical",
@@ -45,8 +47,8 @@ class RasterRendererTest(unittest.TestCase):
         self.assertTrue(result.image_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(len(result.regions), 1)
         rendered_region = result.regions[0]
-        self.assertEqual(rendered_region.cleanup_mode, "masked")
-        self.assertGreater(rendered_region.text_mask_pixels, 100)
+        self.assertEqual(rendered_region.cleanup_mode, "solid_cover")
+        self.assertGreater(rendered_region.covered_pixels, 100)
         self.assertGreaterEqual(rendered_region.typeset_font_size, 7)
         self.assertLess(rendered_region.bubble_bbox.x, region.source_bbox.x)
         self.assertGreater(rendered_region.bubble_bbox.width, region.source_bbox.width)
@@ -54,7 +56,7 @@ class RasterRendererTest(unittest.TestCase):
         self.assertEqual(rendered.size, image.size)
         self.assertGreater(result.timings.total_ms, 0)
 
-    def test_no_container_uses_compact_outline_without_opaque_cover(self) -> None:
+    def test_unsafe_inpainting_uses_a_compact_matched_cover(self) -> None:
         class FailingWorker:
             def inpaint(self, *_args):
                 raise RuntimeError("worker unavailable")
@@ -71,7 +73,10 @@ class RasterRendererTest(unittest.TestCase):
         result = RasterRenderer(inpaint_worker=FailingWorker()).render(image, [region])
 
         rendered_region = result.regions[0]
-        self.assertEqual(rendered_region.cleanup_mode, "outlined_overlay")
+        self.assertIn(
+            rendered_region.cleanup_mode,
+            {"solid_cover", "gradient_cover", "fallback_cover"},
+        )
         self.assertLessEqual(rendered_region.bubble_bbox.height, 0.58)
         self.assertLessEqual(
             rendered_region.bubble_bbox.width * rendered_region.bubble_bbox.height,
@@ -95,7 +100,7 @@ class RasterRendererTest(unittest.TestCase):
 
         self.assertIn(
             result.regions[0].cleanup_mode,
-            {"outlined_overlay", "inpainted_outline"},
+            {"gradient_cover", "inpainted_cover", "fallback_cover"},
         )
 
     def test_pale_artwork_behind_outlined_glyphs_is_not_a_bubble(self) -> None:
@@ -115,7 +120,10 @@ class RasterRendererTest(unittest.TestCase):
 
         result = RasterRenderer(inpaint_worker=object()).render(image, [region])
 
-        self.assertEqual(result.regions[0].cleanup_mode, "outlined_overlay")
+        self.assertIn(
+            result.regions[0].cleanup_mode,
+            {"gradient_cover", "inpainted_cover", "fallback_cover"},
+        )
 
     def test_inpainting_is_bounded_to_the_generated_mask(self) -> None:
         class RedWorker:
@@ -139,8 +147,58 @@ class RasterRendererTest(unittest.TestCase):
         rendered = np.asarray(Image.open(BytesIO(result.image_bytes)).convert("RGB"))
         source = np.asarray(image)
 
-        self.assertEqual(result.regions[0].cleanup_mode, "inpainted_outline")
+        self.assertEqual(result.regions[0].cleanup_mode, "inpainted_cover")
         self.assertTrue(np.array_equal(rendered[:, 200:], source[:, 200:]))
+
+    def test_gradient_cover_obscures_each_source_column_separately(self) -> None:
+        width, height = 400, 500
+        pixels = np.zeros((height, width, 3), dtype="uint8")
+        for x in range(width):
+            pixels[:, x] = (35 + x // 8, 85 + x // 7, 45 + x // 10)
+        image = Image.fromarray(pixels, mode="RGB")
+        draw = ImageDraw.Draw(image)
+        first = BoundingBox(x=0.05, y=0.12, width=0.08, height=0.55)
+        second = BoundingBox(x=0.16, y=0.12, width=0.08, height=0.55)
+        for left in (20, 64):
+            for top in range(75, 315, 42):
+                draw.rectangle((left, top, left + 24, top + 19), fill="white")
+                draw.rectangle(
+                    (left + 4, top + 3, left + 20, top + 16),
+                    fill=(75, 30, 105),
+                )
+        region = region_for(
+            BoundingBox(x=0.05, y=0.12, width=0.19, height=0.55),
+            BoundingBox(x=0.02, y=0.1, width=0.28, height=0.58),
+            "",
+            [first, second],
+        )
+
+        result = RasterRenderer(inpaint_worker=object()).render(image, [region])
+        rendered = np.asarray(
+            Image.open(BytesIO(result.image_bytes)).convert("RGB")
+        )
+
+        self.assertIn(
+            result.regions[0].cleanup_mode,
+            {"gradient_cover", "fallback_cover"},
+        )
+        self.assertEqual(result.regions[0].covered_segment_count, 2)
+        self.assertLessEqual(
+            result.regions[0].bubble_bbox.x
+            + result.regions[0].bubble_bbox.width,
+            0.401,
+        )
+        self.assertFalse(
+            np.any(
+                np.all(
+                    rendered[85:300, 24:40] == (255, 255, 255),
+                    axis=2,
+                )
+            )
+        )
+        self.assertTrue(
+            np.array_equal(rendered[:, 180:], np.asarray(image)[:, 180:])
+        )
 
     def test_word_wrapper_never_splits_tokens(self) -> None:
         renderer = RasterRenderer()
@@ -157,6 +215,16 @@ class RasterRendererTest(unittest.TestCase):
 
         self.assertIsNotNone(lines)
         self.assertEqual(" ".join(lines), "preserve every complete word")
+
+    def test_cover_feather_has_a_fully_opaque_interior_and_soft_edge(self) -> None:
+        alpha = np.asarray(
+            RasterRenderer._feathered_cover_alpha(_PixelBox(0, 0, 40, 50))
+        )
+
+        self.assertGreater(alpha[0, 20], 0)
+        self.assertLess(alpha[0, 20], 255)
+        self.assertEqual(alpha[10, 20], 255)
+        self.assertTrue(np.all(np.diff(alpha[:10, 20].astype("int16")) >= 0))
 
 
 if __name__ == "__main__":
