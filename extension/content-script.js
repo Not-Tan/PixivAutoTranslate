@@ -158,6 +158,7 @@ function logOcrDiagnostics(payload) {
   );
   console.table([payload.ocr_timings_ms || {}]);
   console.table(payload.recognized_text || []);
+  console.table(payload.text_blocks || []);
   console.groupEnd();
 }
 
@@ -166,6 +167,7 @@ function logDiagnostics(result) {
   const regions = (result.regions || []).map((region) => ({
     id: region.id,
     source_text: region.source_text,
+    source_segments: region.source_segments,
     translated_text: region.translated_text,
     confidence: Number(region.confidence || 0).toFixed(4),
     orientation: region.orientation,
