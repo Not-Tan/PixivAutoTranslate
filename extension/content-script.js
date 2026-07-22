@@ -2,7 +2,6 @@ const DEFAULT_SETTINGS = Object.freeze({
   backendUrl: "http://127.0.0.1:8000",
   autoTranslate: false,
   showTranslations: true,
-  translationMode: "fast",
 });
 
 const controllers = new Map();
@@ -137,7 +136,7 @@ class ImageOverlay {
       node.classList.toggle("paragraph", paragraph.length > 48);
       node.classList.toggle(
         "outlined",
-        ["inpainted_outline", "outlined_overlay"].includes(region.cleanup_mode)
+        false
       );
       const textNode = document.createElement("span");
       textNode.className = "region-text";
@@ -324,7 +323,7 @@ function logDiagnostics(result) {
     recognition_provider: region.recognition_provider,
     bubble_bbox: region.bubble_bbox,
     cleanup_mode: region.cleanup_mode,
-    text_mask_pixels: region.text_mask_pixels,
+    covered_pixels: region.covered_pixels,
     typeset_font_size: region.typeset_font_size,
   }));
   console.groupCollapsed(
@@ -389,15 +388,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     scanVisible(true);
     sendResponse({ ok: true });
   } else if (message?.type === "PIXIV_AT_SETTINGS_CHANGED") {
-    const modeChanged = globalThis.PixivAutoTranslateMode.changed(
-      settings.translationMode,
-      message.settings?.translationMode ?? settings.translationMode
-    );
     settings = { ...settings, ...message.settings };
-    if (modeChanged) {
-      processedImages = new WeakMap();
-      for (const overlay of [...controllers.values()]) overlay.destroy();
-    }
     controllers.forEach((overlay) => overlay.updatePosition());
     if (settings.autoTranslate) scheduleScan();
     sendResponse({ ok: true });
