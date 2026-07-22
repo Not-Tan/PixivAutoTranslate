@@ -52,6 +52,9 @@ class MangaOcrRefiner:
     _MIN_REPLACEMENT_AREA = 0.0005
     _MIN_JAPANESE_CHARACTERS = 2
     _MIN_JAPANESE_DENSITY = 0.35
+    _SELECTION_CONFIDENCE = 0.55
+    _SELECTION_JAPANESE_DENSITY = 0.75
+    _LATIN_OR_DIGIT = re.compile(r"[A-Za-z0-9]")
 
     def __init__(
         self,
@@ -60,6 +63,7 @@ class MangaOcrRefiner:
         padding_ratio: float = 0.01,
         force_cpu: bool = False,
         model_cache_dir: str | None = None,
+        max_blocks_per_page: int = 1,
     ) -> None:
         if not 0 <= confidence_threshold <= 1:
             raise ValueError("confidence_threshold must be between 0 and 1.")
@@ -70,6 +74,9 @@ class MangaOcrRefiner:
         self.padding_ratio = padding_ratio
         self.force_cpu = force_cpu
         self.model_cache_dir = model_cache_dir
+        if max_blocks_per_page < 1:
+            raise ValueError("max_blocks_per_page must be positive.")
+        self.max_blocks_per_page = max_blocks_per_page
         if self.model_cache_dir:
             # Configure Hugging Face before PaddleOCR or another dependency can
             # import huggingface_hub and freeze its cache constants.
@@ -101,10 +108,28 @@ class MangaOcrRefiner:
         )
 
     def should_refine(self, region: RecognizedRegion) -> bool:
-        return (
-            region.orientation == "vertical"
-            or region.confidence < self.confidence_threshold
+        japanese_density, latin_or_digit_count, meaningful_count = self._selection_evidence(region)
+        substantial_corruption = (
+            latin_or_digit_count >= 2
+            and latin_or_digit_count / max(1, meaningful_count) >= 0.15
         )
+        return (
+            region.confidence < self._SELECTION_CONFIDENCE
+            or japanese_density < self._SELECTION_JAPANESE_DENSITY
+            or substantial_corruption
+        )
+
+    def _selection_evidence(self, region: RecognizedRegion) -> tuple[float, int, int]:
+        compact = "".join(character for character in region.source_text if not character.isspace())
+        meaningful = [
+            character
+            for character in compact
+            if character.isalnum() or self._JAPANESE_TEXT.match(character)
+        ]
+        japanese_count = len(self._JAPANESE_TEXT.findall(region.source_text))
+        japanese_density = japanese_count / max(1, len(meaningful))
+        latin_or_digit_count = len(self._LATIN_OR_DIGIT.findall(region.source_text))
+        return japanese_density, latin_or_digit_count, len(meaningful)
 
     def _prewarm_sync(self) -> None:
         with self._inference_lock:
@@ -116,9 +141,17 @@ class MangaOcrRefiner:
         regions: list[RecognizedRegion],
     ) -> BlockRefinement:
         total_started = perf_counter()
-        selected = [
-            index for index, region in enumerate(regions) if self.should_refine(region)
+        candidates = [
+            index
+            for index, region in enumerate(regions)
+            if self.should_refine(region)
+            and region.bbox.width * region.bbox.height
+            >= self._MIN_REPLACEMENT_AREA
         ]
+        selected = sorted(
+            candidates,
+            key=lambda index: self._selection_priority(regions[index]),
+        )[: self.max_blocks_per_page]
         if not selected:
             return BlockRefinement(
                 regions=regions,
@@ -191,6 +224,22 @@ class MangaOcrRefiner:
                 fallback_blocks=fallback_blocks,
                 error="; ".join(dict.fromkeys(errors)) or None,
             ),
+        )
+
+    def _selection_priority(self, region: RecognizedRegion) -> tuple[float, ...]:
+        japanese_density, _latin_or_digit_count, meaningful_count = (
+            self._selection_evidence(region)
+        )
+        area = region.bbox.width * region.bbox.height
+        # A high-evidence detector placeholder means Paddle found the styled
+        # glyph group but returned no usable text. Recover that missing
+        # dialogue before spending the single Manga OCR crop on a small noisy
+        # digit or a partially readable block.
+        return (
+            0.0 if meaningful_count == 0 else 1.0,
+            japanese_density,
+            region.confidence,
+            -area,
         )
 
     def _get_model(self):
