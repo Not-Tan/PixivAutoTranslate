@@ -43,6 +43,8 @@ class Settings:
     ollama_timeout_seconds: float
     ollama_keep_alive: str
     result_cache_dir: str
+    log_dir: str
+    job_timeout_seconds: float
     max_image_mb: int
 
     @classmethod
@@ -90,6 +92,11 @@ class Settings:
                 "PIXIV_AT_RESULT_CACHE_DIR", ".cache/results"
             ).strip()
             or ".cache/results",
+            log_dir=os.getenv("PIXIV_AT_LOG_DIR", ".cache/logs").strip()
+            or ".cache/logs",
+            job_timeout_seconds=float(
+                os.getenv("PIXIV_AT_JOB_TIMEOUT_SECONDS", "600")
+            ),
             max_image_mb=int(os.getenv("PIXIV_AT_MAX_IMAGE_MB", "25")),
         )
         if settings.translator_provider == "ollama" and not settings.ollama_model:
@@ -98,6 +105,8 @@ class Settings:
             raise ValueError("PIXIV_AT_MAX_IMAGE_MB must be at least 1.")
         if settings.ollama_timeout_seconds <= 0:
             raise ValueError("PIXIV_AT_OLLAMA_TIMEOUT_SECONDS must be positive.")
+        if settings.job_timeout_seconds <= 0:
+            raise ValueError("PIXIV_AT_JOB_TIMEOUT_SECONDS must be positive.")
         if not 512 <= settings.ocr_detection_max_side <= 4096:
             raise ValueError(
                 "PIXIV_AT_OCR_DETECTION_MAX_SIDE must be between 512 and 4096."
