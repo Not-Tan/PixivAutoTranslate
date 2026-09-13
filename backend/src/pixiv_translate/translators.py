@@ -64,7 +64,11 @@ class OllamaTranslator:
     """Translate Japanese manga through one glossary-aware TranslateGemma model."""
 
     CONTEXT = 2048
-    _MARKER = re.compile(r"(?ms)^\[(\d+)]\s*(.*?)(?=^\[\d+]|\Z)")
+    _MARKER = re.compile(
+        r"(?ms)^[ \t]*[\[【](\d+)[\]】][ \t]*:?[ \t]*"
+        r"(.*?)(?=^[ \t]*[\[【]\d+[\]】][ \t]*:?[ \t]*|\Z)"
+    )
+    _ANY_MARKER = re.compile(r"(?m)^[ \t]*[\[【]\d+[\]】]")
     _JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
     _ENGLISH_TOKEN = re.compile(r"[A-Za-z0-9]")
     _TOFU = re.compile(r"[\u25a1\ufffd]")
@@ -136,15 +140,19 @@ class OllamaTranslator:
             False,
         )
         responses.append(response)
-        try:
-            parsed = self._parse_marked(response, expected_ids)
-            deficient = self._deficient_ids(parsed, ordered_text, expected_ids)
-        except RuntimeError:
-            parsed = {}
-            deficient = expected_ids
+        parsed = self._parse_available_marked(response, expected_ids)
+        if len(expected_ids) == 1 and not parsed:
+            candidate = self._parse_single_candidate(response, expected_ids[0])
+            if candidate is not None and not self._deficient_ids(
+                {expected_ids[0]: candidate},
+                ordered_text,
+                expected_ids,
+            ):
+                parsed[expected_ids[0]] = candidate
+        deficient = self._deficient_ids(parsed, ordered_text, expected_ids)
 
         if deficient:
-            repair_count = 1
+            repair_count += 1
             repair_items = [(index, ordered_text[index]) for index in deficient]
             repair_response = await asyncio.to_thread(
                 self._request,
@@ -152,20 +160,48 @@ class OllamaTranslator:
                 True,
             )
             responses.append(repair_response)
-            try:
-                repaired = self._parse_marked(repair_response, deficient)
-            except RuntimeError as exc:
-                raise RuntimeError(
-                    "TranslateGemma did not return every region marker after one repair attempt."
-                ) from exc
+            repaired = self._parse_available_marked(repair_response, deficient)
+            if len(deficient) == 1 and deficient[0] not in repaired:
+                candidate = self._parse_single_candidate(
+                    repair_response,
+                    deficient[0],
+                )
+                if candidate is not None and not self._deficient_ids(
+                    {deficient[0]: candidate},
+                    ordered_text,
+                    deficient,
+                ):
+                    repaired[deficient[0]] = candidate
             parsed.update(repaired)
+
+        # Batch repairs can still omit or renumber markers. Resolve only the
+        # remaining regions one at a time. With a single source region, an
+        # unmarked English answer has exactly one safe destination.
+        for identifier in self._deficient_ids(parsed, ordered_text, expected_ids):
+            repair_count += 1
+            isolated_response = await asyncio.to_thread(
+                self._request,
+                [(identifier, ordered_text[identifier])],
+                True,
+            )
+            responses.append(isolated_response)
+            candidate = self._parse_single_candidate(
+                isolated_response,
+                identifier,
+            )
+            if candidate is not None and not self._deficient_ids(
+                {identifier: candidate},
+                ordered_text,
+                [identifier],
+            ):
+                parsed[identifier] = candidate
 
         final_deficient = self._deficient_ids(parsed, ordered_text, expected_ids)
         if final_deficient:
             identifiers = ", ".join(str(value) for value in final_deficient)
             raise RuntimeError(
                 "TranslateGemma returned incomplete, untranslated, or non-English "
-                f"text for region(s): {identifiers}."
+                f"text for region(s): {identifiers}, including after isolated recovery."
             )
 
         if self._digest is None:
@@ -271,26 +307,77 @@ class OllamaTranslator:
         response: dict,
         expected_ids: list[int],
     ) -> dict[int, str]:
-        try:
-            content = str(response["message"]["content"]).strip()
-        except (KeyError, TypeError) as exc:
-            raise RuntimeError("TranslateGemma returned no marked output.") from exc
-        matches = list(cls._MARKER.finditer(content))
-        if not matches or content[: matches[0].start()].strip():
-            raise RuntimeError("TranslateGemma returned malformed region markers.")
-        pairs = [
-            (int(match.group(1)), match.group(2).strip()) for match in matches
-        ]
-        by_id = {identifier: text for identifier, text in pairs}
-        if (
-            len(pairs) != len(expected_ids)
-            or set(by_id) != set(expected_ids)
-            or any(not text for text in by_id.values())
-        ):
+        by_id = cls._parse_available_marked(response, expected_ids)
+        if set(by_id) != set(expected_ids):
             raise RuntimeError(
                 "Translation output must contain every region ID exactly once."
             )
         return by_id
+
+    @classmethod
+    def _response_content(cls, response: dict) -> str:
+        try:
+            content = str(response["message"]["content"]).strip()
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError("TranslateGemma returned no marked output.") from exc
+        if not content:
+            raise RuntimeError("TranslateGemma returned an empty response.")
+        if content.startswith("```") and content.endswith("```"):
+            lines = content.splitlines()
+            if len(lines) >= 3:
+                content = "\n".join(lines[1:-1]).strip()
+        return content
+
+    @classmethod
+    def _parse_available_marked(
+        cls,
+        response: dict,
+        expected_ids: list[int],
+    ) -> dict[int, str]:
+        try:
+            content = cls._response_content(response)
+        except RuntimeError:
+            return {}
+        matches = list(cls._MARKER.finditer(content))
+        expected = set(expected_ids)
+        candidates: dict[int, list[str]] = {}
+        for match in matches:
+            identifier = int(match.group(1))
+            text = match.group(2).strip()
+            if identifier in expected and text:
+                candidates.setdefault(identifier, []).append(text)
+        # A duplicate ID is ambiguous. Keep other unique regions and recover
+        # the duplicate independently instead of discarding the whole page.
+        return {
+            identifier: values[0]
+            for identifier, values in candidates.items()
+            if len(values) == 1
+        }
+
+    @classmethod
+    def _parse_single_candidate(
+        cls,
+        response: dict,
+        expected_id: int,
+    ) -> str | None:
+        try:
+            content = cls._response_content(response)
+        except RuntimeError:
+            return None
+        parsed = cls._parse_available_marked(response, [expected_id])
+        if expected_id in parsed:
+            return parsed[expected_id]
+        # Never reinterpret a response bearing the wrong marker. Plain output
+        # is accepted only because this request contains one source region.
+        if cls._ANY_MARKER.search(content):
+            return None
+        content = re.sub(
+            r"(?i)^\s*(?:english\s+translation|translation|english)\s*:\s*",
+            "",
+            content,
+            count=1,
+        ).strip()
+        return content or None
 
     def _deficient_ids(
         self,

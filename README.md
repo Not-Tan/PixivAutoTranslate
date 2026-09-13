@@ -28,6 +28,40 @@ when Pixiv resizes an artwork.
 
 ## Quick start
 
+### Windows automatic startup (existing installation)
+
+Once the root `.venv` and `backend/.env` are configured, run this once from
+the project folder in PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1
+```
+
+This installs **Pixiv AutoTranslate Backend** in Windows Task Scheduler for your
+current account and starts it immediately. It runs without a terminal window,
+15 seconds after sign-in, including on battery power. No administrator account
+or stored password is required. Failed processes retry after one minute (up to
+999 retries); duplicate launches are suppressed. Close any manually started
+backend first so port 8000 is available.
+
+The launcher uses the root `.venv`, loads `backend/.env`, and keeps the server
+on `127.0.0.1:8000`. It waits for Ollama at login and starts a local Ollama server
+if needed. Model warmup can take several minutes and consumes memory while the
+backend is running. This setup starts at sign-in, not before anyone logs in.
+
+```powershell
+# Show task state, health, and recent startup errors:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\autostart-status.ps1
+# Stop the task and remove automatic startup:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\remove-autostart.ps1
+```
+
+Startup/output logs rotate under `backend/.cache/logs/startup.log` (5 MB each,
+three backups); regular job logs remain in their configured directory. To
+restart after code or `.env` changes, use Task Scheduler to **End** then **Run**
+the task. If the project folder moves, remove the old task first and reinstall
+from the new location. The removal script retains your models and cache.
+
 ### 1. Start the local backend
 
 Python 3.11 or newer is recommended.

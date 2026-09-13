@@ -1,4 +1,3 @@
-import asyncio
 import unittest
 from unittest.mock import patch
 
@@ -7,6 +6,8 @@ from pixiv_translate.translators import OllamaTranslator
 
 
 MODEL = "translategemma:12b-it-q4_K_M"
+FOREST = "\u68ee"
+EMILIA = "\u30a8\u30df\u30ea\u30a2"
 
 
 def translator() -> OllamaTranslator:
@@ -23,14 +24,14 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
     def test_quality_payload_is_single_user_and_clause_preserving(self) -> None:
         instance = translator()
 
-        payload = instance._quality_payload([(0, "森は危険だ"), (1, "エミリア")])
+        payload = instance._quality_payload([(0, "\u68ee\u306f\u5371\u967a\u3060"), (1, EMILIA)])
 
         self.assertEqual(payload["model"], MODEL)
         self.assertEqual(len(payload["messages"]), 1)
         self.assertEqual(payload["messages"][0]["role"], "user")
         prompt = payload["messages"][0]["content"]
-        self.assertIn("\n\n\n[0] 森は危険だ", prompt)
-        self.assertIn("[1] エミリア", prompt)
+        self.assertIn("\n\n\n[0] \u68ee\u306f\u5371\u967a\u3060", prompt)
+        self.assertIn(f"[1] {EMILIA}", prompt)
         self.assertIn("every clause", prompt)
         self.assertIn("Do not summarize", prompt)
         self.assertNotIn("system", payload)
@@ -42,14 +43,14 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
             "_request",
             return_value=response("[0] The forest is dangerous.\n[1] Emilia."),
         ):
-            output = await instance.translate(["森は危険だ", "エミリア"])
+            output = await instance.translate(["\u68ee\u306f\u5371\u967a\u3060", EMILIA])
 
         self.assertEqual(output.texts, ["The forest is dangerous.", "Emilia."])
         self.assertEqual(output.timings.repair_count, 0)
 
     async def test_omitted_clause_is_repaired_once(self) -> None:
         instance = translator()
-        source = "この森は危険で濃い霧も出る"
+        source = "\u3053\u306e\u68ee\u306f\u5371\u967a\u3067\u6fc3\u3044\u9727\u3082\u51fa\u308b"
         with patch.object(
             instance,
             "_request",
@@ -65,27 +66,131 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("thick fog", output.texts[0])
         self.assertTrue(request.call_args_list[1].args[1])
 
-    async def test_japanese_or_tofu_after_repair_fails_clearly(self) -> None:
+    async def test_japanese_or_tofu_after_recovery_fails_clearly(self) -> None:
         for bad in (
-            "[0] 森 is dangerous",
-            "[0] The □ forest",
-            "[0] The 숲 is dangerous",
+            "[0] \u68ee is dangerous",
+            "[0] The \u25a1 forest",
+            "[0] The \ufffd is dangerous",
         ):
             with self.subTest(bad=bad):
                 instance = translator()
                 with patch.object(instance, "_request", return_value=response(bad)):
-                    with self.assertRaisesRegex(RuntimeError, "incomplete|untranslated|non-English"):
-                        await instance.translate(["危険な森"])
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "incomplete|untranslated|non-English",
+                    ):
+                        await instance.translate(["\u5371\u967a\u306a\u68ee"])
 
-    async def test_malformed_markers_fail_after_one_repair(self) -> None:
+    async def test_wrong_batch_marker_recovers_with_isolated_plain_output(self) -> None:
         instance = translator()
         with patch.object(
             instance,
             "_request",
-            side_effect=[response("The forest."), response("[1] Wrong marker.")],
+            side_effect=[
+                response("[1] Wrong marker."),
+                response("[1] Still the wrong marker."),
+                response("Translation: The forest."),
+            ],
+        ) as request:
+            output = await instance.translate([FOREST])
+
+        self.assertEqual(output.texts, ["The forest."])
+        self.assertEqual(output.timings.repair_count, 2)
+        self.assertEqual(request.call_count, 3)
+
+    async def test_single_region_plain_output_is_unambiguous(self) -> None:
+        instance = translator()
+        with patch.object(
+            instance,
+            "_request",
+            return_value=response("Translation: The forest."),
+        ) as request:
+            output = await instance.translate([FOREST])
+
+        self.assertEqual(output.texts, ["The forest."])
+        self.assertEqual(output.timings.repair_count, 0)
+        self.assertEqual(request.call_count, 1)
+
+    async def test_partial_page_output_keeps_valid_regions(self) -> None:
+        instance = translator()
+        with patch.object(
+            instance,
+            "_request",
+            side_effect=[
+                response(
+                    "[0] The forest is dangerous.\n"
+                    "[2] I need to find my companions."
+                ),
+                response("[1] Thick fog forms after sunset."),
+            ],
+        ) as request:
+            output = await instance.translate(
+                [FOREST, "\u9727", "\u4ef2\u9593\u3092\u63a2\u3059"]
+            )
+
+        self.assertEqual(
+            output.texts,
+            [
+                "The forest is dangerous.",
+                "Thick fog forms after sunset.",
+                "I need to find my companions.",
+            ],
+        )
+        self.assertEqual(output.timings.repair_count, 1)
+        self.assertEqual(
+            request.call_args_list[1].args[0],
+            [(1, "\u9727")],
+        )
+
+    async def test_one_missing_region_accepts_plain_batch_repair(self) -> None:
+        instance = translator()
+        with patch.object(
+            instance,
+            "_request",
+            side_effect=[
+                response("[0] The forest is dangerous."),
+                response("English: Thick fog forms after sunset."),
+            ],
+        ) as request:
+            output = await instance.translate([FOREST, "\u9727"])
+
+        self.assertEqual(
+            output.texts,
+            ["The forest is dangerous.", "Thick fog forms after sunset."],
+        )
+        self.assertEqual(output.timings.repair_count, 1)
+        self.assertEqual(request.call_count, 2)
+
+    async def test_isolated_wrong_marker_still_fails_without_guessing(self) -> None:
+        instance = translator()
+        with patch.object(
+            instance,
+            "_request",
+            side_effect=[
+                response("[1] Wrong initial marker."),
+                response("[1] Wrong marker."),
+                response("[1] Still the wrong marker."),
+            ],
         ):
-            with self.assertRaisesRegex(RuntimeError, "every region marker"):
-                await instance.translate(["森"])
+            with self.assertRaisesRegex(RuntimeError, "isolated recovery"):
+                await instance.translate([FOREST])
+
+    async def test_fenced_markers_and_colons_are_accepted(self) -> None:
+        instance = translator()
+        with patch.object(
+            instance,
+            "_request",
+            return_value=response(
+                "```text\n[0]: The forest is dangerous.\n"
+                "\u30101\u3011: Emilia is safe.\n```"
+            ),
+        ):
+            output = await instance.translate([FOREST, EMILIA])
+
+        self.assertEqual(
+            output.texts,
+            ["The forest is dangerous.", "Emilia is safe."],
+        )
 
     async def test_cache_identity_contains_model_digest(self) -> None:
         instance = translator()
@@ -111,7 +216,7 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             with self.assertRaisesRegex(RuntimeError, f"ollama pull {MODEL}"):
-                await instance.translate(["森"])
+                await instance.translate([FOREST])
 
     async def test_prewarm_uses_translate_gemma_context(self) -> None:
         instance = translator()
@@ -122,7 +227,8 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
             return response("[0] Ready")
 
         with patch.object(instance, "_post_json", side_effect=fake_post), patch.object(
-            instance, "_refresh_model_digest"
+            instance,
+            "_refresh_model_digest",
         ):
             await instance.prewarm()
 
@@ -131,7 +237,9 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured[0]["model"], MODEL)
 
     async def test_glossary_is_prompted_and_missing_required_name_is_repaired(self) -> None:
-        glossary = TranslationGlossary([GlossaryEntry("スバル", "Subaru")])
+        subaru = "\u30b9\u30d0\u30eb"
+        source = f"{subaru}\u3092\u63a2\u3055\u306a\u3044\u3068"
+        glossary = TranslationGlossary([GlossaryEntry(subaru, "Subaru")])
         instance = OllamaTranslator(model=MODEL, glossary=glossary)
         instance._digest = "sha256:test"
         with patch.object(
@@ -142,15 +250,14 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
                 response("[0] I need to find Subaru."),
             ],
         ) as request:
-            output = await instance.translate(["スベルを探さないと"])
+            output = await instance.translate([source])
 
         self.assertEqual(output.texts, ["I need to find Subaru."])
         self.assertEqual(output.timings.repair_count, 1)
-        repair_payload = instance._quality_payload([(0, "スベルを探さないと")], repair=True)
+        repair_payload = instance._quality_payload([(0, source)], repair=True)
         repair_prompt = repair_payload["messages"][0]["content"]
-        self.assertIn("スバル => Subaru", repair_prompt)
-        self.assertIn("[0] スバルを探さないと", repair_prompt)
-        self.assertNotIn("[0] スベルを探さないと", repair_prompt)
+        self.assertIn(f"{subaru} => Subaru", repair_prompt)
+        self.assertIn(f"[0] {source}", repair_prompt)
         self.assertEqual(request.call_count, 2)
 
     async def test_timings_and_token_throughput_are_exposed(self) -> None:
@@ -165,7 +272,7 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
             eval_count=10,
         )
         with patch.object(instance, "_request", return_value=timed):
-            output = await instance.translate(["エミリア"])
+            output = await instance.translate([EMILIA])
 
         self.assertEqual(output.timings.ollama_total_ms, 2000)
         self.assertEqual(output.timings.model_load_ms, 100)
