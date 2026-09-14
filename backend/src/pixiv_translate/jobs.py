@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from time import monotonic
 from uuid import uuid4
 
 from .models import JobEvent, JobSnapshot, JobStage, TranslationResult
@@ -19,6 +20,7 @@ class JobRecord:
     result: TranslationResult | None = None
     rendered_image: bytes | None = None
     error: str | None = None
+    last_seen: float = field(default_factory=monotonic)
 
 
 class JobStore:
@@ -35,6 +37,12 @@ class JobStore:
 
     def get(self, job_id: str) -> JobRecord | None:
         return self._jobs.get(job_id)
+
+    def touch(self, job_id: str) -> None:
+        """Record that a client is still waiting for this job."""
+        job = self._jobs.get(job_id)
+        if job is not None:
+            job.last_seen = monotonic()
 
     def add_event(
         self,

@@ -70,6 +70,10 @@ class OllamaTranslator:
     )
     _ANY_MARKER = re.compile(r"(?m)^[ \t]*[\[【]\d+[\]】]")
     _JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
+    # Elongation marks and repeated sound units (ドドドド, ドキドキ) stretch a
+    # sound effect without adding words the translation must contain.
+    _ELONGATION = re.compile(r"[\u30fc\u3063\u30c3]")
+    _REPEATED_UNIT = re.compile(r"(.{1,3}?)\1+")
     _ENGLISH_TOKEN = re.compile(r"[A-Za-z0-9]")
     _TOFU = re.compile(r"[\u25a1\ufffd]")
 
@@ -322,6 +326,9 @@ class OllamaTranslator:
             raise RuntimeError("TranslateGemma returned no marked output.") from exc
         if not content:
             raise RuntimeError("TranslateGemma returned an empty response.")
+        # Full-width Latin (ＯＫ, ［1］) is valid output, but the typesetting
+        # font has no glyphs for it and the marker parser expects ASCII.
+        content = unicodedata.normalize("NFKC", content)
         if content.startswith("```") and content.endswith("```"):
             lines = content.splitlines()
             if len(lines) >= 3:
@@ -388,7 +395,7 @@ class OllamaTranslator:
         deficient: list[int] = []
         for identifier in expected_ids:
             text = translated.get(identifier, "").strip()
-            japanese_count = len(self._JAPANESE.findall(source_text[identifier]))
+            japanese_count = self._meaningful_japanese_count(source_text[identifier])
             minimum_words = max(1, japanese_count // 5)
             word_count = len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", text))
             if (
@@ -402,6 +409,11 @@ class OllamaTranslator:
             ):
                 deficient.append(identifier)
         return deficient
+
+    @classmethod
+    def _meaningful_japanese_count(cls, text: str) -> int:
+        japanese = cls._ELONGATION.sub("", "".join(cls._JAPANESE.findall(text)))
+        return len(cls._REPEATED_UNIT.sub(r"\1", japanese))
 
     @staticmethod
     def _contains_non_latin_letters(text: str) -> bool:

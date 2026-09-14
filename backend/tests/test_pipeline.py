@@ -822,6 +822,30 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(proposals, [])
 
+    def test_detection_touching_the_right_edge_survives_float_rounding(self) -> None:
+        # These inputs made x + width land one ulp above 1.0 and failed the page.
+        box = PaddleOcrExtractor._normalize_box([100, 40, 1136, 400], 1136, 1600)
+
+        self.assertLessEqual(box.x + box.width, 1)
+        self.assertAlmostEqual(box.x + box.width, 1, places=12)
+
+    def test_right_tile_detection_maps_back_inside_the_image(self) -> None:
+        inner = PaddleOcrExtractor._normalize_box([325, 40, 600, 400], 600, 1600)
+
+        mapped = PaddleOcrExtractor._map_detection_from_tile(
+            DetectedRegion(bbox=inner, confidence=0.9),
+            BoundingBox(x=0.45, y=0.0, width=0.55, height=1.0),
+        )
+
+        self.assertLessEqual(mapped.bbox.x + mapped.bbox.width, 1)
+        self.assertAlmostEqual(mapped.bbox.x + mapped.bbox.width, 1, places=12)
+
+    def test_box_that_genuinely_leaves_the_image_is_still_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "normalized image bounds"):
+            BoundingBox(x=0.6, y=0.1, width=0.5, height=0.2)
+        with self.assertRaisesRegex(ValueError, "normalized image bounds"):
+            BoundingBox(x=0.1, y=0.9, width=0.2, height=0.100001)
+
 
 if __name__ == "__main__":
     unittest.main()

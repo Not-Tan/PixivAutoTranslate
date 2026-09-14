@@ -30,8 +30,9 @@ contract useful to future canvas and editing interfaces.
 
 ## Contracts
 
-`POST /v1/jobs` returns `protocol_version: 3` plus status, events, and rendered
-artifact URLs. The authoritative status response includes the current `stage`,
+`POST /v1/jobs` returns `protocol_version: 3` plus status, events, rendered
+artifact, and cancel URLs. `POST /v1/jobs/{id}/cancel` fails a job that is still
+queued; a job that has started processing keeps running so its result is cached. The authoritative status response includes the current `stage`,
 `message`, `progress`, monotonically increasing `revision`, UTC `updated_at`, and
 either a terminal `result` or `error`. Every transition changes the revision.
 The extension polls immediately and at 750-millisecond intervals with a
@@ -195,16 +196,21 @@ translation time. The server logs a structured source/translation report, and
 the content script exposes equivalent tables in the Pixiv page's developer
 console, including the recognition provider chosen for each block.
 
-Job execution is bounded by a 600-second watchdog. The store attaches the result
+Job execution is bounded by a 600-second watchdog that starts when the job
+acquires the processing permit, not when it is submitted; on expiry the job is
+cancelled and releases the permit. The store attaches the result
 and rendered PNG before publishing the `completed` revision. Structured rotating
 logs under `.cache/logs` are scheduled only after state publication and execute
 off the event loop, so blocked or failed diagnostics cannot conceal a terminal
 snapshot. A PNG fetch/decode failure is separately bounded to ten seconds in the
 extension and resolves to DOM regions with a non-blocking warning.
 
-`TranslationRunner` owns a one-permit semaphore around cache lookup and pipeline
-execution. This prevents auto-translate from running multiple CPU-heavy images at
-once. Successful results are persisted as versioned JSON plus a rendered PNG by
+`TranslationRunner` owns a one-permit semaphore around pipeline execution. This
+prevents auto-translate from running multiple CPU-heavy images at once. A cache
+hit that needs no rendering returns before the semaphore, so finished pages never
+wait behind queued work. Queued jobs report their position as `Waiting for N
+earlier page(s)`. When a job reaches the permit, it is skipped if it was
+cancelled or if no client has polled it for 180 seconds. Successful results are persisted as versioned JSON plus a rendered PNG by
 a namespaced SHA-256 content hash and indexed by source URL in memory. Duplicate
 jobs that arrived while the first was running wait for it, then reuse both the
 cached result and its PNG without rerunning OCR, translation, cleanup, or

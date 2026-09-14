@@ -3,12 +3,18 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping
 
 
 _KATAKANA_RUN = re.compile(r"[\u30a0-\u30ff\u30fc\u30fb]{2,}")
+_SMALL_KANA = str.maketrans("ァィゥェォッャュョヮヵヶ", "アイウエオツヤユヨワカケ")
+# OCR drops kana from short names (スル and スバ for スバル), but ordinary words
+# also sit one substitution away (スキル, スカル). Three-kana terms therefore
+# accept a dropped kana or a look-alike swap (スベル, スパル), not any other swap.
+_SHORT_TERM_LENGTH = 3
 
 
 @dataclass(frozen=True)
@@ -80,15 +86,12 @@ class TranslationGlossary:
     def near_source_matches(self, text: str) -> tuple[GlossaryEntry, ...]:
         """Find one-edit katakana name/term variants likely caused by OCR."""
 
-        runs = _KATAKANA_RUN.findall(text)
-        matches: list[GlossaryEntry] = []
-        for entry in self.entries:
-            source = entry.source
-            if source in text or len(source) < 3 or not self._is_katakana_term(source):
-                continue
-            if any(self._run_contains_near_term(run, source) for run in runs):
-                matches.append(entry)
-        return tuple(matches)
+        return tuple(
+            entry
+            for entry in self.entries
+            if entry.source not in text
+            and self._near_term_span(text, entry.source) is not None
+        )
 
     def corroborates_replacement(self, paddle_text: str, manga_text: str) -> bool:
         """Return true when Manga OCR restores a glossary term near-missed by Paddle."""
@@ -103,17 +106,9 @@ class TranslationGlossary:
 
         normalized = text
         for entry in self.entries:
-            if entry.source in normalized or not self._is_katakana_term(entry.source):
+            if entry.source in normalized:
                 continue
-            replacement_span: tuple[int, int] | None = None
-            for match in _KATAKANA_RUN.finditer(normalized):
-                near_span = self._near_term_span(match.group(0), entry.source)
-                if near_span is not None:
-                    replacement_span = (
-                        match.start() + near_span[0],
-                        match.start() + near_span[1],
-                    )
-                    break
+            replacement_span = self._near_term_span(normalized, entry.source)
             if replacement_span is not None:
                 start, end = replacement_span
                 normalized = normalized[:start] + entry.source + normalized[end:]
@@ -150,24 +145,54 @@ class TranslationGlossary:
         )
 
     @classmethod
-    def _run_contains_near_term(cls, run: str, term: str) -> bool:
-        return cls._near_term_span(run, term) is not None
+    def _near_term_span(cls, text: str, term: str) -> tuple[int, int] | None:
+        """Locate the first whole katakana word within one OCR edit of a term.
+
+        Only complete words qualify, so ordinary vocabulary that merely
+        contains a near-match (ライバル containing イバル) is never rewritten.
+        """
+        if len(term) < 3 or not cls._is_katakana_term(term):
+            return None
+        for start, end in cls._katakana_word_spans(text):
+            if cls._is_near_term(text[start:end], term):
+                return start, end
+        return None
+
+    @staticmethod
+    def _katakana_word_spans(text: str) -> Iterator[tuple[int, int]]:
+        """Yield each katakana run and, for ・ compounds, each named part."""
+        for match in _KATAKANA_RUN.finditer(text):
+            yield match.span()
+            offset = match.start()
+            for part in match.group(0).split("・"):
+                if len(part) >= 2 and len(part) < len(match.group(0)):
+                    yield offset, offset + len(part)
+                offset += len(part) + 1
 
     @classmethod
-    def _near_term_span(cls, run: str, term: str) -> tuple[int, int] | None:
-        candidates: list[tuple[int, int, int, int]] = []
-        for width in range(max(2, len(term) - 1), len(term) + 2):
-            for start in range(0, len(run) - width + 1):
-                candidate = run[start : start + width]
-                distance = cls._bounded_edit_distance(candidate, term, 1)
-                if candidate != term and distance <= 1:
-                    candidates.append(
-                        (distance, abs(width - len(term)), start, width)
-                    )
-        if not candidates:
-            return None
-        _distance, _width_delta, start, width = min(candidates)
-        return start, start + width
+    def _is_near_term(cls, word: str, term: str) -> bool:
+        if word == term or cls._bounded_edit_distance(word, term, 1) != 1:
+            return False
+        if len(term) > _SHORT_TERM_LENGTH or len(word) < len(term):
+            return True
+        return len(word) == len(term) and all(
+            cls._look_alike_kana(first, second)
+            for first, second in zip(word, term)
+            if first != second
+        )
+
+    @staticmethod
+    def _look_alike_kana(first: str, second: str) -> bool:
+        """Kana differing only by size or voicing mark, or sharing a mark (バ/ベ)."""
+        first_base, *first_mark = unicodedata.normalize(
+            "NFD", first.translate(_SMALL_KANA)
+        )
+        second_base, *second_mark = unicodedata.normalize(
+            "NFD", second.translate(_SMALL_KANA)
+        )
+        return first_base == second_base or bool(
+            first_mark and first_mark == second_mark
+        )
 
     @staticmethod
     def _bounded_edit_distance(first: str, second: str, limit: int) -> int:

@@ -4,7 +4,7 @@ import unittest
 
 from pixiv_translate.cache import ResultCache
 from pixiv_translate.models import PerformanceDiagnostics, TranslationResult
-from pixiv_translate.runner import TranslationRunner
+from pixiv_translate.runner import JobAbandoned, TranslationRunner
 
 
 def result_for(source_url: str | None) -> TranslationResult:
@@ -64,8 +64,29 @@ class FakeRenderedPipeline(FakePipeline):
         return result._rendered_image_bytes
 
 
+class GatedPipeline(FakePipeline):
+    """Holds the b"slow" page until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def process(self, image_bytes, *args, **kwargs):
+        if image_bytes == b"slow":
+            await self.release.wait()
+        return await super().process(image_bytes, *args, **kwargs)
+
+
 async def ignore_progress(*_args):
     return None
+
+
+async def eventually(predicate, timeout: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("Condition was not reached in time.")
+        await asyncio.sleep(0.005)
 
 
 class ResultCacheTest(unittest.TestCase):
@@ -185,6 +206,108 @@ class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cached_pipeline.calls, 0)
             self.assertEqual(cached_pipeline.render_calls, 0)
             self.assertEqual(outcome.rendered_image_bytes, b"fresh-png")
+
+    async def test_cached_page_does_not_wait_behind_running_work(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = GatedPipeline()
+            runner = TranslationRunner(pipeline, ResultCache(directory, "test"))
+            await runner.process(b"cached", None, ignore_progress)
+            slow = asyncio.create_task(
+                runner.process(b"slow", None, ignore_progress, ticket="slow")
+            )
+            await eventually(lambda: runner.is_processing("slow"))
+
+            cached = await asyncio.wait_for(
+                runner.process(b"cached", None, ignore_progress), 1
+            )
+
+            self.assertTrue(cached.cache_hit)
+            self.assertFalse(slow.done())
+            pipeline.release.set()
+            await slow
+
+    async def test_queue_wait_does_not_count_toward_the_watchdog(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = FakePipeline()
+            runner = TranslationRunner(pipeline, ResultCache(directory, "test"))
+
+            # Each page takes about 0.02 s, so the last of ten waits ~0.18 s in
+            # the queue: longer than its budget, which covers only its own work.
+            outcomes = await asyncio.gather(
+                *(
+                    runner.process(
+                        f"page-{page}".encode(),
+                        None,
+                        ignore_progress,
+                        timeout_seconds=0.15,
+                    )
+                    for page in range(10)
+                )
+            )
+
+            self.assertEqual(len(outcomes), 10)
+            self.assertEqual(pipeline.calls, 10)
+
+    async def test_watchdog_stops_a_hung_job_and_frees_the_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = GatedPipeline()
+            runner = TranslationRunner(pipeline, ResultCache(directory, "test"))
+
+            hung = asyncio.create_task(
+                runner.process(
+                    b"slow", None, ignore_progress, ticket="hung", timeout_seconds=0.2
+                )
+            )
+            await eventually(lambda: runner.is_processing("hung"))
+            following = asyncio.create_task(
+                runner.process(b"next", None, ignore_progress, timeout_seconds=0.5)
+            )
+
+            with self.assertRaises(TimeoutError):
+                await hung
+            outcome = await asyncio.wait_for(following, 1)
+
+            self.assertFalse(outcome.cache_hit)
+            self.assertEqual(pipeline.calls, 1)
+
+    async def test_job_nobody_waits_for_is_skipped_when_its_turn_comes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = FakePipeline()
+            runner = TranslationRunner(pipeline, ResultCache(directory, "test"))
+
+            with self.assertRaises(JobAbandoned):
+                await runner.process(
+                    b"image", None, ignore_progress, still_wanted=lambda: False
+                )
+            outcome = await asyncio.wait_for(
+                runner.process(b"image", None, ignore_progress), 1
+            )
+
+            self.assertFalse(outcome.cache_hit)
+            self.assertEqual(pipeline.calls, 1)
+
+    async def test_queue_position_counts_the_running_job_and_earlier_waiters(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = GatedPipeline()
+            runner = TranslationRunner(pipeline, ResultCache(directory, "test"))
+            running = asyncio.create_task(
+                runner.process(b"slow", None, ignore_progress, ticket="first")
+            )
+            await eventually(lambda: runner.is_processing("first"))
+            second = asyncio.create_task(
+                runner.process(b"two", None, ignore_progress, ticket="second")
+            )
+            await eventually(lambda: runner.jobs_ahead("second") is not None)
+            third = asyncio.create_task(
+                runner.process(b"three", None, ignore_progress, ticket="third")
+            )
+            await eventually(lambda: runner.jobs_ahead("third") is not None)
+
+            self.assertIsNone(runner.jobs_ahead("first"))
+            self.assertEqual(runner.jobs_ahead("second"), 1)
+            self.assertEqual(runner.jobs_ahead("third"), 2)
+            pipeline.release.set()
+            await asyncio.gather(running, second, third)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,22 @@
       return Number(value) === PROTOCOL_VERSION;
     }
 
+    // Frees the backend queue when the page stops waiting. The backend ignores
+    // this for work already in progress, so that result still reaches its cache.
+    function requestBackendCancellation() {
+      if (!job.cancel_url) return;
+      try {
+        Promise.resolve(
+          fetchImpl(endpoint(backendUrl, job.cancel_url), {
+            method: "POST",
+            cache: "no-store",
+          })
+        ).catch(() => {});
+      } catch (_error) {
+        // Polling has already stopped; a missed cancellation only costs queue time.
+      }
+    }
+
     function schedulePoll() {
       if (terminal) return;
       pollTimer = setTimeout(() => void pollOnce(), pollIntervalMs);
@@ -157,6 +173,7 @@
         if (terminal) return;
         terminal = true;
         cleanup();
+        requestBackendCancellation();
       },
     });
   }

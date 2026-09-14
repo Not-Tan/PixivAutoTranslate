@@ -66,6 +66,25 @@ class FakeRenderedPipeline:
         return result
 
 
+class BlockingPipeline:
+    """Holds every uncached page until the test releases it."""
+
+    renderer = None
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.started: list[bytes] = []
+
+    async def cache_identity(self):
+        return "translategemma:12b-it-q4_K_M@blocking"
+
+    async def process(self, image_bytes, source_url, on_progress, image_download_ms=None):
+        self.started.append(image_bytes)
+        await on_progress(JobStage.DETECTING, "Detecting text", 0.25, None)
+        await asyncio.to_thread(self.release.wait, 5)
+        return completed_result(source_url)
+
+
 class AppApiTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -111,6 +130,22 @@ class AppApiTest(unittest.TestCase):
                 return accepted, snapshot
             time.sleep(0.01)
         self.fail("Job did not reach a terminal snapshot.")
+
+    def _submit(self, payload: bytes) -> dict:
+        response = self.client.post(
+            "/v1/jobs", content=payload, headers={"Content-Type": "image/png"}
+        )
+        self.assertEqual(response.status_code, 202)
+        return response.json()
+
+    def _poll_until(self, accepted: dict, condition) -> dict:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            snapshot = self.client.get(accepted["status_url"]).json()
+            if condition(snapshot):
+                return snapshot
+            time.sleep(0.01)
+        self.fail(f"Job never reached the expected state; last: {snapshot}")
 
     def test_cache_namespace_includes_capture_pipeline_revision(self) -> None:
         namespace = json.loads(app_module.cache_namespace)
@@ -191,6 +226,38 @@ class AppApiTest(unittest.TestCase):
         self.assertTrue(all(item["stage"] == "completed" for item in completed.values()))
         for accepted in accepted_jobs:
             self.assertEqual(self.client.get(accepted["rendered_url"]).content, PNG_BYTES)
+
+    def test_cancel_drops_a_queued_page_but_finishes_the_running_one(self) -> None:
+        pipeline = BlockingPipeline()
+        self.addCleanup(pipeline.release.set)
+        app_module.pipeline = pipeline
+        app_module.runner = TranslationRunner(
+            pipeline, ResultCache(self.temporary.name, namespace="cancel")
+        )
+
+        running = self._submit(b"running page")
+        self._poll_until(running, lambda snapshot: snapshot["stage"] == "detecting")
+        queued = self._submit(b"queued page")
+        waiting = self._poll_until(
+            queued,
+            lambda snapshot: snapshot["message"] == "Waiting for 1 earlier page(s)",
+        )
+        self.assertEqual(waiting["stage"], "queued")
+
+        cancelled = self.client.post(queued["cancel_url"]).json()
+        kept = self.client.post(running["cancel_url"]).json()
+
+        self.assertTrue(cancelled["cancelled"])
+        self.assertFalse(kept["cancelled"])
+        snapshot = self.client.get(queued["status_url"]).json()
+        self.assertEqual(snapshot["stage"], "failed")
+        self.assertIn("Cancelled", snapshot["error"])
+        pipeline.release.set()
+        finished = self._poll_until(
+            running, lambda snapshot: snapshot["stage"] in {"completed", "failed"}
+        )
+        self.assertEqual(finished["stage"], "completed")
+        self.assertEqual(pipeline.started, [b"running page"])
 
     def test_legacy_quality_request_uses_the_single_model(self) -> None:
         response = self.client.post(
@@ -297,23 +364,45 @@ class TerminalPublicationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app_module.store.snapshot(job.id).stage, JobStage.COMPLETED)
 
     async def test_watchdog_publishes_failed_terminal_snapshot(self) -> None:
-        class HungRunner:
-            async def process(self, *_args, **_kwargs):
-                await asyncio.sleep(0.05)
+        class HungPipeline:
+            async def cache_identity(self):
+                return "hung"
 
-        app_module.runner = HungRunner()
+            async def process(self, *_args, **_kwargs):
+                await asyncio.sleep(1)
+
         app_module.settings = replace(
             app_module.settings,
             job_timeout_seconds=0.01,
         )
-        job = app_module.store.create()
+        with tempfile.TemporaryDirectory() as directory:
+            app_module.runner = TranslationRunner(
+                HungPipeline(), ResultCache(directory, namespace="watchdog")
+            )
+            job = app_module.store.create()
 
-        await app_module._run_job(job.id, b"image", None, None)
+            await app_module._run_job(job.id, b"image", None, None)
 
         snapshot = app_module.store.snapshot(job.id)
         self.assertEqual(snapshot.stage, JobStage.FAILED)
         self.assertEqual(snapshot.progress, 1)
         self.assertIn("timed out", snapshot.error)
+
+    async def test_queued_job_nobody_polls_is_skipped(self) -> None:
+        pipeline = FakeRenderedPipeline()
+        with tempfile.TemporaryDirectory() as directory:
+            app_module.runner = TranslationRunner(
+                pipeline, ResultCache(directory, namespace="abandoned")
+            )
+            job = app_module.store.create()
+            job.last_seen -= app_module.ABANDONED_JOB_SECONDS + 1
+
+            await app_module._run_job(job.id, b"image", None, None)
+
+        snapshot = app_module.store.snapshot(job.id)
+        self.assertEqual(snapshot.stage, JobStage.FAILED)
+        self.assertIn("stopped waiting", snapshot.error)
+        self.assertEqual(pipeline.calls, 0)
 
 
 class JobSnapshotTest(unittest.TestCase):

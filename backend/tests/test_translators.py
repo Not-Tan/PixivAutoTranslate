@@ -66,6 +66,33 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("thick fog", output.texts[0])
         self.assertTrue(request.call_args_list[1].args[1])
 
+    async def test_sound_effects_and_drawn_out_cries_need_no_repair(self) -> None:
+        for source, english in (
+            ("ドドドドドドドドドドドド", "Dododododododo"),
+            ("うわあああああああああ", "Waaaaaah!"),
+            ("あああああああああああああああっ！！", "Aaaaaaaaaah!!"),
+            ("ドキドキドキドキ", "Thump thump"),
+        ):
+            with self.subTest(source=source):
+                instance = translator()
+                with patch.object(
+                    instance, "_request", return_value=response(f"[0] {english}")
+                ) as request:
+                    output = await instance.translate([source])
+
+                self.assertEqual(output.texts, [english])
+                self.assertEqual(request.call_count, 1)
+
+    async def test_full_width_latin_output_is_normalized_and_accepted(self) -> None:
+        instance = translator()
+        with patch.object(
+            instance, "_request", return_value=response("［0］ ＯＫ！")
+        ) as request:
+            output = await instance.translate(["オーケー！"])
+
+        self.assertEqual(output.texts, ["OK!"])
+        self.assertEqual(request.call_count, 1)
+
     async def test_japanese_or_tofu_after_recovery_fails_clearly(self) -> None:
         for bad in (
             "[0] \u68ee is dangerous",

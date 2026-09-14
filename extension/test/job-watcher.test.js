@@ -163,6 +163,47 @@ async function cancellationSuppressesStaleCompletion() {
   assert.deepEqual(completed, []);
 }
 
+async function cancellationReleasesTheQueuedBackendJob() {
+  const requests = [];
+  const watcher = globalThis.PixivAutoTranslateJobs.createJobWatcher({
+    backendUrl: "http://127.0.0.1:8000/",
+    job: { ...job("queued"), cancel_url: "/v1/jobs/queued/cancel" },
+    fetchImpl: (url, options = {}) => {
+      requests.push(`${options.method || "GET"} ${url}`);
+      if (options.method === "POST") return Promise.resolve(response({ cancelled: true }));
+      return new Promise((_resolve, reject) => {
+        options.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    },
+    pollIntervalMs: 1,
+  });
+  await delay(1);
+  watcher.cancel();
+  watcher.cancel();
+  await delay(3);
+  assert.deepEqual(
+    requests.filter((request) => request.startsWith("POST")),
+    ["POST http://127.0.0.1:8000/v1/jobs/queued/cancel"]
+  );
+}
+
+async function finishedJobIsNotCancelledOnTheBackend() {
+  const methods = [];
+  const watcher = globalThis.PixivAutoTranslateJobs.createJobWatcher({
+    backendUrl: "http://127.0.0.1:8000",
+    job: { ...job("done"), cancel_url: "/v1/jobs/done/cancel" },
+    fetchImpl: async (_url, options = {}) => {
+      methods.push(options.method || "GET");
+      return response(snapshot("completed", 2, { result: { done: true } }));
+    },
+    pollIntervalMs: 1,
+  });
+  await delay(5);
+  watcher.cancel();
+  await delay(3);
+  assert.deepEqual(methods, ["GET"]);
+}
+
 (async () => {
   await immediateCacheCompletion();
   await progressesFromNinetyPercentToCompleted();
@@ -171,7 +212,9 @@ async function cancellationSuppressesStaleCompletion() {
   await rejectsProtocolMismatch();
   await rejectsSnapshotProtocolMismatch();
   await cancellationSuppressesStaleCompletion();
-  console.log("job-watcher: 7 cases passed");
+  await cancellationReleasesTheQueuedBackendJob();
+  await finishedJobIsNotCancelledOnTheBackend();
+  console.log("job-watcher: 9 cases passed");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -17,8 +18,13 @@ from .job_logging import configure_job_logger
 from .jobs import JobStore
 from .models import JobAccepted, JobSnapshot, JobStage
 from .protocol import BACKEND_VERSION, CACHE_PIPELINE_REVISION, PROTOCOL_VERSION
-from .runner import RunOutcome, TranslationRunner
+from .runner import JobAbandoned, RunOutcome, TranslationRunner
 
+
+# A queued job whose status nobody has requested for this long belongs to a
+# closed tab. Chrome throttles polling in hidden tabs to about once a minute.
+ABANDONED_JOB_SECONDS = 180.0
+TERMINAL_STAGES = frozenset({JobStage.COMPLETED, JobStage.FAILED})
 
 settings = Settings.from_env()
 MAX_IMAGE_BYTES = settings.max_image_mb * 1024 * 1024
@@ -27,6 +33,7 @@ pipeline = build_pipeline(settings)
 glossary = getattr(pipeline, "glossary", None)
 diagnostics_logger = configure_job_logger(settings.log_dir)
 active_tasks: set[asyncio.Task] = set()
+job_tasks: dict[str, asyncio.Task] = {}
 prewarm_status: dict[str, str] = {
     "ocr": "pending",
     "manga_ocr": "pending" if settings.manga_ocr_enabled else "disabled",
@@ -135,25 +142,52 @@ async def create_job(
             "cache_status": "unknown",
         }
     )
-    _track_task(
-        asyncio.create_task(
-            _run_job(job.id, image_bytes, source_url, download_ms)
-        )
-    )
+    task = asyncio.create_task(_run_job(job.id, image_bytes, source_url, download_ms))
+    _track_task(task)
+    job_tasks[job.id] = task
+    task.add_done_callback(lambda _done, job_id=job.id: job_tasks.pop(job_id, None))
     return JobAccepted(
         id=job.id,
         status_url=f"/v1/jobs/{job.id}",
         events_url=f"/v1/jobs/{job.id}/events",
         rendered_url=f"/v1/jobs/{job.id}/rendered",
+        cancel_url=f"/v1/jobs/{job.id}/cancel",
     )
 
 
 @app.get("/v1/jobs/{job_id}", response_model=JobSnapshot)
 async def get_job(job_id: str) -> JobSnapshot:
-    snapshot = store.snapshot(job_id)
-    if snapshot is None:
+    if store.get(job_id) is None:
         raise HTTPException(status_code=404, detail="Job not found.")
-    return snapshot
+    store.touch(job_id)
+    _publish_queue_position(job_id)
+    return store.snapshot(job_id)
+
+
+@app.post("/v1/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str) -> dict[str, object]:
+    """Drop a queued job the page no longer needs.
+
+    A job that is already processing keeps running so its result reaches the
+    cache; abandoning it would waste the work already done.
+    """
+    job = store.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    is_processing = getattr(runner, "is_processing", None)
+    cancelled = job.stage == JobStage.QUEUED and not (
+        is_processing is not None and is_processing(job_id)
+    )
+    if cancelled:
+        _fail_job(
+            job_id,
+            "Cancelled because the Pixiv page no longer shows this image.",
+            "cancelled",
+        )
+        task = job_tasks.pop(job_id, None)
+        if task is not None:
+            task.cancel()
+    return {"id": job_id, "cancelled": cancelled, "stage": job.stage.value}
 
 
 @app.get("/v1/jobs/{job_id}/rendered")
@@ -186,6 +220,7 @@ async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
             job = store.get(job_id)
             if job is None:
                 break
+            store.touch(job_id)
 
             for event in job.events[cursor:]:
                 cursor += 1
@@ -229,18 +264,14 @@ async def _run_job(
         _schedule_log(record)
 
     try:
-        processing_task = asyncio.create_task(
-            runner.process(
-                image_bytes,
-                source_url,
-                progress,
-                image_download_ms=download_ms,
-            )
-        )
-        _track_task(processing_task)
-        outcome = await asyncio.wait_for(
-            asyncio.shield(processing_task),
-            timeout=settings.job_timeout_seconds,
+        outcome = await runner.process(
+            image_bytes,
+            source_url,
+            progress,
+            image_download_ms=download_ms,
+            ticket=job_id,
+            still_wanted=lambda: _still_wanted(job_id),
+            timeout_seconds=settings.job_timeout_seconds,
         )
         result = outcome.result
         job = store.get(job_id)
@@ -273,6 +304,13 @@ async def _run_job(
             }
         )
         _track_task(asyncio.create_task(asyncio.to_thread(_write_diagnostics, job_id, outcome)))
+    except JobAbandoned:
+        _fail_job(
+            job_id,
+            "Skipped because the Pixiv page stopped waiting for this image. "
+            "Translate it again to retry.",
+            "abandoned",
+        )
     except TimeoutError:
         message = (
             "Translation timed out after "
@@ -309,6 +347,43 @@ async def _run_job(
             },
             logging.ERROR,
         )
+
+
+def _still_wanted(job_id: str) -> bool:
+    job = store.get(job_id)
+    return (
+        job is not None
+        and job.stage not in TERMINAL_STAGES
+        and time.monotonic() - job.last_seen <= ABANDONED_JOB_SECONDS
+    )
+
+
+def _publish_queue_position(job_id: str) -> None:
+    """Refresh a queued job's message so a long wait never looks like a hang."""
+    job = store.get(job_id)
+    jobs_ahead = getattr(runner, "jobs_ahead", None)
+    if job is None or job.stage != JobStage.QUEUED or jobs_ahead is None:
+        return
+    ahead = jobs_ahead(job_id)
+    message = f"Waiting for {ahead} earlier page(s)"
+    if ahead and message != job.message:
+        store.add_event(job_id, JobStage.QUEUED, message, 0.0)
+
+
+def _fail_job(job_id: str, message: str, outcome: str) -> None:
+    job = store.get(job_id)
+    if job is None or job.stage in TERMINAL_STAGES:
+        return
+    event = store.fail(job_id, message)
+    _schedule_log(
+        {
+            "event": "terminal",
+            "job_id": job_id,
+            "revision": event.sequence,
+            "stage": event.stage.value,
+            "outcome": outcome,
+        }
+    )
 
 
 def _track_task(task: asyncio.Task) -> None:

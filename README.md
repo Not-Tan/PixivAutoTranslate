@@ -203,7 +203,10 @@ Every job uses the 8.1 GB `translategemma:12b-it-q4_K_M` model with TranslateGem
 Japanese-to-English prompt and numbered region markers. The prompt explicitly
 preserves every clause, intention, name, honorific, sound effect, and tone
 without summarizing. Output must contain each exact marker once, be nonempty and
-English-only, and meet a conservative source/output completeness check.
+English-only, and meet a conservative source/output completeness check. That
+check ignores elongation marks and repeated sound units, so `ドドドドドド` may
+become a single English word. Full-width Latin output such as `ＯＫ` is
+normalized to ASCII before validation and typesetting.
 Deficient regions are retried once; a second malformed, Japanese, tofu-box, or
 incomplete result fails clearly instead of being attached to the wrong box.
 
@@ -212,7 +215,9 @@ Only terms relevant to the current page are added to the prompt. Exact terms and
 one-character katakana OCR near-matches must use the configured English spelling;
 near-matches are deterministically normalized for the translation prompt while
 the original OCR string remains available in diagnostics. Otherwise that region
-is retried. Editing the glossary changes its digest and
+is retried. A near-match must be a whole katakana word, so `ライバル` never
+matches `スバル`. Three-kana terms accept a dropped kana or a look-alike swap:
+`スル`, `スベル`, and `スパル` restore `スバル`, but `スキル` does not. Editing the glossary changes its digest and
 automatically bypasses results cached with the previous terminology.
 
 The 12B model is the strongest practical local TranslateGemma option for a 16 GB
@@ -251,7 +256,13 @@ configuration problems can still be inspected.
 - Ollama translation and preload requests use `keep_alive: "30m"`, avoiding the
   normal five-minute inactive unload during a reading session.
 - One expensive image pipeline runs at a time. Additional auto-translate jobs
-  remain queued instead of competing for CPU and memory.
+  remain queued instead of competing for CPU and memory, and report how many
+  earlier pages they are waiting for. Already translated pages skip the queue.
+- Queued pages the browser no longer needs are dropped: the extension cancels
+  them when their image leaves the page or the route changes, and the backend
+  skips any queued job whose status nobody has requested for 180 seconds (a
+  closed tab). A page that is already processing always finishes into the
+  cache.
 - Completed results and their rendered PNGs are cached together under
   `.cache/results` by SHA-256 content hash, with image-URL aliases in memory.
   The disk namespace includes the OCR and translation configuration so changing
@@ -277,7 +288,9 @@ translated base-page image from appearing behind `#1`, `#2`, and later pages.
 
 Every snapshot includes `message`, `progress`, `revision`, and `updated_at`.
 Backend work has a 600-second watchdog, so a hung provider becomes a `failed`
-snapshot rather than a permanent percentage. The backend attaches the result
+snapshot rather than a permanent percentage. The watchdog starts when a page
+begins processing, so time spent waiting in the queue never counts against it,
+and a timed-out job is stopped so the next page can start. The backend attaches the result
 and PNG before publishing `completed`; diagnostic formatting and log writes run
 afterward outside the API event loop.
 

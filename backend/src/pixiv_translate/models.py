@@ -9,6 +9,18 @@ from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from .protocol import PROTOCOL_VERSION
 
 
+# Normalized edges come from separately rounded divisions, so a box touching the
+# right or bottom image edge can overshoot 1.0 by a few ulps.
+_EDGE_ROUNDING_TOLERANCE = 1e-9
+
+
+def _extent_within_image(origin: float, extent: float) -> float:
+    clamped = 1 - origin
+    if origin + extent - 1 > _EDGE_ROUNDING_TOLERANCE or clamped <= 0:
+        raise ValueError("Bounding box must stay within normalized image bounds.")
+    return clamped
+
+
 class JobStage(StrEnum):
     QUEUED = "queued"
     DETECTING = "detecting"
@@ -29,8 +41,10 @@ class BoundingBox(BaseModel):
 
     @model_validator(mode="after")
     def stays_inside_image(self) -> BoundingBox:
-        if self.x + self.width > 1 or self.y + self.height > 1:
-            raise ValueError("Bounding box must stay within normalized image bounds.")
+        if self.x + self.width > 1:
+            self.width = _extent_within_image(self.x, self.width)
+        if self.y + self.height > 1:
+            self.height = _extent_within_image(self.y, self.height)
         return self
 
 
@@ -131,6 +145,7 @@ class JobAccepted(BaseModel):
     status_url: str
     events_url: str
     rendered_url: str
+    cancel_url: str
 
 
 class JobSnapshot(BaseModel):
