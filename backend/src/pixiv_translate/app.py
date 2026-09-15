@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -61,12 +62,18 @@ cache_namespace = json.dumps(
     },
     sort_keys=True,
 )
-result_cache = ResultCache(settings.result_cache_dir, namespace=cache_namespace)
+result_cache = ResultCache(
+    settings.result_cache_dir,
+    namespace=cache_namespace,
+    # 0 disables the size limit.
+    max_bytes=settings.result_cache_max_mb * 1024 * 1024 or None,
+)
 runner = TranslationRunner(pipeline, result_cache)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await asyncio.to_thread(_prune_result_cache)
     prewarm_status.update(await pipeline.prewarm())
     _schedule_log({"event": "prewarm", "providers": prewarm_status})
     yield
@@ -347,6 +354,29 @@ async def _run_job(
             },
             logging.ERROR,
         )
+
+
+def _prune_result_cache() -> None:
+    try:
+        # Prune whichever cache the current runner serves results from.
+        report = runner.result_cache.prune(
+            obsolete_namespace=_from_another_pipeline_revision
+        )
+    except Exception as exc:
+        # Cleanup is housekeeping; it must never keep the backend from starting.
+        _write_log(logging.ERROR, {"event": "cache_prune", "exception": str(exc)})
+        return
+    _write_log(logging.INFO, {"event": "cache_prune", **asdict(report)})
+
+
+def _from_another_pipeline_revision(namespace: str) -> bool:
+    """Results cached under other settings become readable again when those
+    settings return; results from another pipeline revision never do."""
+    try:
+        revision = json.loads(namespace).get("pipeline_revision")
+    except (AttributeError, TypeError, ValueError):
+        return True
+    return revision != CACHE_PIPELINE_REVISION
 
 
 def _still_wanted(job_id: str) -> bool:

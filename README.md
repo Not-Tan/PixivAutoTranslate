@@ -57,7 +57,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\remove-autostart.p
 ```
 
 Startup/output logs rotate under `backend/.cache/logs/startup.log` (5 MB each,
-three backups); regular job logs remain in their configured directory. To
+three backups); regular job logs remain in their configured directory.
+Per-request HTTP access lines are not logged, because the extension's status
+polling would otherwise fill the startup log within days. To
 restart after code or `.env` changes, use Task Scheduler to **End** then **Run**
 the task. If the project folder moves, remove the old task first and reinstall
 from the new location. The removal script retains your models and cache.
@@ -267,8 +269,13 @@ configuration problems can still be inspected.
   `.cache/results` by SHA-256 content hash, with image-URL aliases in memory.
   The disk namespace includes the OCR and translation configuration so changing
   providers, models, or the capture algorithm does not reuse an incompatible
-  result. Capture changes therefore bypass older bad entries without deleting
-  the cache directory.
+  result. At startup the backend deletes entries no version can read again:
+  results from another pipeline revision or an older cache format, damaged
+  files, and PNGs whose result is missing. Results cached under other settings
+  are kept, because restoring those settings makes them valid again.
+- The disk cache is capped at `PIXIV_AT_RESULT_CACHE_MAX_MB` (1024 by default;
+  `0` removes the limit). Startup and every newly cached page delete the least
+  recently used pages first until the cache fits.
 
 Submitting the same artwork again restores its PNG directly without repeating
 OCR, translation, cleanup, or typesetting. Restart the backend after changing

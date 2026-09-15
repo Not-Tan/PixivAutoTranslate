@@ -1,6 +1,10 @@
 import asyncio
+import json
+import os
 import tempfile
+import time
 import unittest
+from pathlib import Path
 
 from pixiv_translate.cache import ResultCache
 from pixiv_translate.models import PerformanceDiagnostics, TranslationResult
@@ -15,6 +19,18 @@ def result_for(source_url: str | None) -> TranslationResult:
         regions=[],
         diagnostics=PerformanceDiagnostics(),
     )
+
+
+def rendered_result(png_bytes: bytes) -> TranslationResult:
+    result = result_for(None)
+    result.rendered_image_available = True
+    result._rendered_image_bytes = png_bytes
+    return result
+
+
+def set_last_used(cache: ResultCache, content_hash: str, seconds_ago: float) -> None:
+    moment = time.time() - seconds_ago
+    os.utime(cache._cache_path(content_hash), (moment, moment))
 
 
 class FakePipeline:
@@ -138,6 +154,92 @@ class ResultCacheTest(unittest.TestCase):
             reloaded = ResultCache(directory, namespace="missing-artifact-test")
 
             self.assertIsNone(reloaded.get(content_hash, None))
+
+    def test_prune_deletes_only_entries_no_version_can_read(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            current = ResultCache(directory, namespace="rev-2|mangaocr")
+            current_hash = current.hash_content(b"current")
+            current.put(current_hash, None, rendered_result(b"current png"))
+            # Restoring this setting makes its results readable again.
+            other_setting = ResultCache(directory, namespace="rev-2|paddle-only")
+            other_hash = other_setting.hash_content(b"other setting")
+            other_setting.put(other_hash, None, result_for(None))
+            retired = ResultCache(directory, namespace="rev-1|mangaocr")
+            retired.put(retired.hash_content(b"retired"), None, rendered_result(b"old"))
+            old_format_hash = current.hash_content(b"old format")
+            current.put(old_format_hash, None, result_for(None))
+            old_format = current._cache_path(old_format_hash)
+            payload = json.loads(old_format.read_text(encoding="utf-8"))
+            payload["schema_version"] = ResultCache.SCHEMA_VERSION - 1
+            old_format.write_text(json.dumps(payload), encoding="utf-8")
+            (folder / f"{'a' * 64}.png").write_bytes(b"png without a result")
+            (folder / f"{'b' * 64}.json").write_text("{", encoding="utf-8")
+            (folder / "holiday.png").write_bytes(b"not written by the cache")
+
+            report = ResultCache(directory, namespace="rev-2|mangaocr").prune(
+                obsolete_namespace=lambda namespace: not namespace.startswith("rev-2|")
+            )
+
+            self.assertEqual(report.obsolete_entries, 4)
+            self.assertEqual(report.evicted_entries, 0)
+            self.assertEqual(report.remaining_entries, 2)
+            self.assertEqual(
+                {path.name for path in folder.iterdir()},
+                {
+                    current._cache_path(current_hash).name,
+                    current._artifact_path(current_hash).name,
+                    other_setting._cache_path(other_hash).name,
+                    "holiday.png",
+                },
+            )
+            reloaded = ResultCache(directory, namespace="rev-2|mangaocr")
+            self.assertIsNotNone(reloaded.get(current_hash, None))
+
+    def test_prune_evicts_least_recently_used_entries_over_the_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            writer = ResultCache(directory, namespace="limit")
+            hashes = [
+                writer.hash_content(page) for page in (b"oldest", b"middle", b"newest")
+            ]
+            for seconds_ago, content_hash in zip((300, 200, 100), hashes):
+                writer.put(content_hash, None, rendered_result(b"x" * 10_000))
+                set_last_used(writer, content_hash, seconds_ago)
+            # Serving the oldest page makes it the most recently used one.
+            self.assertIsNotNone(writer.get(hashes[0], None))
+            entry_bytes = writer._cache_path(hashes[0]).stat().st_size + 10_000
+
+            limited = ResultCache(
+                directory, namespace="limit", max_bytes=int(entry_bytes * 2.5)
+            )
+            report = limited.prune()
+
+            self.assertEqual(report.evicted_entries, 1)
+            self.assertEqual(report.remaining_entries, 2)
+            self.assertLessEqual(report.remaining_bytes, limited.max_bytes)
+            self.assertIsNotNone(limited.get(hashes[0], None))
+            self.assertIsNone(limited.get(hashes[1], None))
+            self.assertIsNotNone(limited.get(hashes[2], None))
+
+    def test_put_keeps_the_disk_cache_within_its_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResultCache(directory, namespace="limit")
+            first = cache.hash_content(b"first")
+            cache.put(first, None, rendered_result(b"x" * 10_000))
+            entry_bytes = sum(path.stat().st_size for path in Path(directory).iterdir())
+            cache.max_bytes = int(entry_bytes * 2.5)
+            set_last_used(cache, first, 300)
+            second = cache.hash_content(b"second")
+            cache.put(second, None, rendered_result(b"x" * 10_000))
+            set_last_used(cache, second, 200)
+            third = cache.hash_content(b"third")
+
+            cache.put(third, None, rendered_result(b"x" * 10_000))
+
+            reloaded = ResultCache(directory, namespace="limit")
+            self.assertIsNone(reloaded.get(first, None))
+            self.assertIsNotNone(reloaded.get(second, None))
+            self.assertIsNotNone(reloaded.get(third, None))
 
 
 class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):

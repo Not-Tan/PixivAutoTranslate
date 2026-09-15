@@ -26,6 +26,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.ollama_keep_alive, "30m")
         self.assertEqual(settings.ollama_model, "translategemma:12b-it-q4_K_M")
         self.assertEqual(settings.result_cache_dir, ".cache/results")
+        self.assertEqual(settings.result_cache_max_mb, 1024)
         self.assertEqual(settings.log_dir, ".cache/logs")
         self.assertEqual(settings.job_timeout_seconds, 600)
 
@@ -60,6 +61,15 @@ class SettingsTest(unittest.TestCase):
             clear=True,
         ):
             with self.assertRaisesRegex(ValueError, "requires.*paddleocr"):
+                Settings.from_env()
+
+    def test_negative_result_cache_limit_is_rejected(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"PIXIV_AT_RESULT_CACHE_MAX_MB": "-1"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "RESULT_CACHE_MAX_MB"):
                 Settings.from_env()
 
     def test_invalid_inpaint_radius_is_rejected(self) -> None:

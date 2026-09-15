@@ -216,7 +216,10 @@ jobs that arrived while the first was running wait for it, then reuse both the
 cached result and its PNG without rerunning OCR, translation, cleanup, or
 typesetting. Cache variants contain the TranslateGemma model digest;
 the namespace also contains an explicit pipeline revision so a backend update
-can ignore obsolete OCR/rendering results without deleting cache files.
+ignores obsolete OCR/rendering results. Application startup deletes those
+entries, older cache formats, and damaged files, then evicts the least recently
+used pages beyond `PIXIV_AT_RESULT_CACHE_MAX_MB`; every new result enforces the
+same limit. Results from other settings in the current revision are kept.
 
 ## Implemented backend providers
 

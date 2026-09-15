@@ -26,9 +26,11 @@ LOG = logging.getLogger("pixiv.launcher")
 
 
 def command() -> list[str]:
+    # The extension polls job status more than once a second per page; logging
+    # each request would bury startup errors and fill the rotating log in days.
     return [str(PYTHON), "-u", "-m", "uvicorn", "pixiv_translate.app:app",
             "--app-dir", "src", "--host", "127.0.0.1", "--port", "8000",
-            "--env-file", ".env"]
+            "--env-file", ".env", "--no-access-log"]
 
 
 def ollama_ready(base_url: str) -> bool:

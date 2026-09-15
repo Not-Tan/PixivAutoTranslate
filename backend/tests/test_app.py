@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
@@ -287,6 +288,49 @@ class AppApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertIn("removed", response.json()["detail"])
         self.assertIn("0.4.1", response.json()["detail"])
+
+
+class StartupCachePruneTest(unittest.TestCase):
+    def test_startup_removes_results_from_other_pipeline_revisions(self) -> None:
+        def namespace(revision: str, ocr_provider: str) -> str:
+            return json.dumps(
+                {"pipeline_revision": revision, "ocr_provider": ocr_provider},
+                sort_keys=True,
+            )
+
+        current = namespace(CACHE_PIPELINE_REVISION, "paddleocr")
+        other_settings = namespace(CACHE_PIPELINE_REVISION, "mock")
+        with tempfile.TemporaryDirectory() as directory:
+            for entry_namespace in (
+                current,
+                other_settings,
+                namespace("retired-revision", "paddleocr"),
+            ):
+                writer = ResultCache(directory, namespace=entry_namespace)
+                writer.put(writer.hash_content(b"page"), None, completed_result(None))
+            runner = TranslationRunner(
+                FakeRenderedPipeline(), ResultCache(directory, namespace=current)
+            )
+            records = []
+            with (
+                patch.object(app_module, "runner", runner),
+                patch.object(
+                    app_module,
+                    "_write_log",
+                    lambda _level, record: records.append(record),
+                ),
+            ):
+                app_module._prune_result_cache()
+
+            remaining = {
+                json.loads(path.read_text(encoding="utf-8"))["namespace"]
+                for path in Path(directory).glob("*.json")
+            }
+
+        self.assertEqual(remaining, {current, other_settings})
+        self.assertEqual(records[0]["event"], "cache_prune")
+        self.assertEqual(records[0]["obsolete_entries"], 1)
+        self.assertTrue(app_module._from_another_pipeline_revision("not json"))
 
 
 class RenderedImageEndpointTest(unittest.IsolatedAsyncioTestCase):
