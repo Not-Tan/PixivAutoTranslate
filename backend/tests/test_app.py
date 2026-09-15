@@ -260,6 +260,48 @@ class AppApiTest(unittest.TestCase):
         self.assertEqual(finished["stage"], "completed")
         self.assertEqual(pipeline.started, [b"running page"])
 
+    def test_prefetched_page_waits_behind_a_page_on_screen(self) -> None:
+        pipeline = BlockingPipeline()
+        self.addCleanup(pipeline.release.set)
+        app_module.pipeline = pipeline
+        app_module.runner = TranslationRunner(
+            pipeline, ResultCache(self.temporary.name, namespace="priority")
+        )
+
+        running = self._submit(b"running page")
+        self._poll_until(running, lambda snapshot: snapshot["stage"] == "detecting")
+        response = self.client.post(
+            "/v1/jobs?priority=prefetch",
+            content=b"next page",
+            headers={"Content-Type": "image/png"},
+        )
+        self.assertEqual(response.status_code, 202)
+        prefetch = response.json()
+        on_screen = self._submit(b"page on screen")
+
+        self._poll_until(
+            on_screen,
+            lambda snapshot: snapshot["message"] == "Waiting for 1 earlier page(s)",
+        )
+        self._poll_until(
+            prefetch,
+            lambda snapshot: snapshot["message"] == "Waiting for 2 earlier page(s)",
+        )
+        pipeline.release.set()
+        self._poll_until(prefetch, lambda snapshot: snapshot["stage"] == "completed")
+        self.assertEqual(
+            pipeline.started, [b"running page", b"page on screen", b"next page"]
+        )
+
+    def test_unknown_priority_is_rejected(self) -> None:
+        response = self.client.post(
+            "/v1/jobs?priority=urgent",
+            content=b"image",
+            headers={"Content-Type": "image/png"},
+        )
+
+        self.assertEqual(response.status_code, 422)
+
     def test_legacy_quality_request_uses_the_single_model(self) -> None:
         response = self.client.post(
             "/v1/jobs?translation_mode=quality",

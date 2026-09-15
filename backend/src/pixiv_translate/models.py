@@ -109,6 +109,7 @@ class PerformanceDiagnostics(BaseModel):
     translation_output_tokens: int | None = Field(default=None, ge=0)
     translation_tokens_per_second: float | None = Field(default=None, ge=0)
     translation_repair_count: int = Field(default=0, ge=0)
+    translation_prime_ms: float | None = Field(default=None, ge=0)
     bubble_detection_ms: float | None = Field(default=None, ge=0)
     text_mask_ms: float | None = Field(default=None, ge=0)
     cleanup_ms: float | None = Field(default=None, ge=0)

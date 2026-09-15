@@ -7,6 +7,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,7 +20,7 @@ from .job_logging import configure_job_logger
 from .jobs import JobStore
 from .models import JobAccepted, JobSnapshot, JobStage
 from .protocol import BACKEND_VERSION, CACHE_PIPELINE_REVISION, PROTOCOL_VERSION
-from .runner import JobAbandoned, RunOutcome, TranslationRunner
+from .runner import JobAbandoned, JobPriority, RunOutcome, TranslationRunner
 
 
 # A queued job whose status nobody has requested for this long belongs to a
@@ -119,6 +120,8 @@ async def create_job(
     source_url: str | None = Query(default=None, max_length=4096),
     download_ms: float | None = Query(default=None, ge=0, le=600_000),
     translation_mode: str | None = Query(default=None),
+    # Pages translated ahead of the reader wait behind every page on screen.
+    priority: Literal["visible", "prefetch"] = Query(default="visible"),
 ) -> JobAccepted:
     if translation_mode is not None and translation_mode.lower() != "quality":
         raise HTTPException(
@@ -147,9 +150,18 @@ async def create_job(
             "stage": job.stage.value,
             "progress": job.progress,
             "cache_status": "unknown",
+            "priority": priority,
         }
     )
-    task = asyncio.create_task(_run_job(job.id, image_bytes, source_url, download_ms))
+    task = asyncio.create_task(
+        _run_job(
+            job.id,
+            image_bytes,
+            source_url,
+            download_ms,
+            JobPriority[priority.upper()],
+        )
+    )
     _track_task(task)
     job_tasks[job.id] = task
     task.add_done_callback(lambda _done, job_id=job.id: job_tasks.pop(job_id, None))
@@ -250,6 +262,7 @@ async def _run_job(
     image_bytes: bytes,
     source_url: str | None,
     download_ms: float | None,
+    priority: JobPriority = JobPriority.VISIBLE,
 ) -> None:
     async def progress(stage: JobStage, message: str, value: float, payload: dict | None) -> None:
         event = store.add_event(job_id, stage, message, value, payload)
@@ -279,6 +292,7 @@ async def _run_job(
             ticket=job_id,
             still_wanted=lambda: _still_wanted(job_id),
             timeout_seconds=settings.job_timeout_seconds,
+            priority=priority,
         )
         result = outcome.result
         job = store.get(job_id)

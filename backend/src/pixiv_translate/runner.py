@@ -1,13 +1,31 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import IntEnum
 from time import perf_counter
 
 from .cache import ResultCache
 from .models import JobStage, TranslationResult
 from .pipeline import ProgressCallback, TranslationPipeline
+
+
+class JobPriority(IntEnum):
+    """Lower values run first, so a prefetched page never delays one on screen."""
+
+    VISIBLE = 0
+    PREFETCH = 1
+
+
+@dataclass(order=True)
+class _Waiter:
+    priority: int
+    arrival: int
+    ticket: object = field(compare=False)
+    turn: asyncio.Future = field(compare=False)
 
 
 @dataclass(frozen=True)
@@ -32,16 +50,17 @@ class TranslationRunner:
     ) -> None:
         self.pipeline = pipeline
         self.result_cache = result_cache
-        self._processing_gate = asyncio.Semaphore(1)
-        self._waiting: list[object] = []
+        self._busy = False
+        self._waiting: list[_Waiter] = []
+        self._arrivals = itertools.count()
         self._processing: object | None = None
 
     def jobs_ahead(self, ticket: object) -> int | None:
         """Count jobs that run before a queued ticket, or None once it left the queue."""
-        if ticket not in self._waiting:
-            return None
-        running = 1 if self._processing is not None else 0
-        return self._waiting.index(ticket) + running
+        for position, waiter in enumerate(sorted(self._waiting)):
+            if waiter.ticket == ticket:
+                return position + (1 if self._busy else 0)
+        return None
 
     def is_processing(self, ticket: object) -> bool:
         return self._processing is not None and self._processing == ticket
@@ -56,6 +75,7 @@ class TranslationRunner:
         ticket: object | None = None,
         still_wanted: Callable[[], bool] | None = None,
         timeout_seconds: float | None = None,
+        priority: JobPriority = JobPriority.VISIBLE,
     ) -> RunOutcome:
         content_hash = self.result_cache.hash_content(image_bytes)
         cache_identity = getattr(self.pipeline, "cache_identity", None)
@@ -78,11 +98,7 @@ class TranslationRunner:
             return cached
 
         ticket = object() if ticket is None else ticket
-        self._waiting.append(ticket)
-        try:
-            await self._processing_gate.acquire()
-        finally:
-            self._waiting.remove(ticket)
+        await self._wait_for_turn(ticket, priority)
         try:
             if still_wanted is not None and not still_wanted():
                 raise JobAbandoned()
@@ -100,7 +116,36 @@ class TranslationRunner:
                 )
         finally:
             self._processing = None
-            self._processing_gate.release()
+            self._hand_over()
+
+    async def _wait_for_turn(self, ticket: object, priority: JobPriority) -> None:
+        """Wait for the single processing slot: pages on screen first, then
+        arrival order. A running job is never interrupted."""
+        if not self._busy:
+            self._busy = True
+            return
+        turn = asyncio.get_running_loop().create_future()
+        waiter = _Waiter(priority, next(self._arrivals), ticket, turn)
+        heapq.heappush(self._waiting, waiter)
+        try:
+            await turn
+        except asyncio.CancelledError:
+            if turn.done() and not turn.cancelled():
+                # Cancelled just as the slot arrived: pass it on, or the queue stalls.
+                self._hand_over()
+            elif waiter in self._waiting:
+                self._waiting.remove(waiter)
+                heapq.heapify(self._waiting)
+            raise
+
+    def _hand_over(self) -> None:
+        """Give the slot to the most urgent waiter, or free it."""
+        while self._waiting:
+            waiter = heapq.heappop(self._waiting)
+            if not waiter.turn.done():
+                waiter.turn.set_result(None)
+                return
+        self._busy = False
 
     async def _process_exclusively(
         self,

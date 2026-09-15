@@ -31,7 +31,10 @@ contract useful to future canvas and editing interfaces.
 ## Contracts
 
 `POST /v1/jobs` returns `protocol_version: 3` plus status, events, rendered
-artifact, and cancel URLs. `POST /v1/jobs/{id}/cancel` fails a job that is still
+artifact, and cancel URLs. An optional `priority=prefetch` query marks a page
+the extension translates ahead of the reader; it waits behind every page on
+screen (`priority=visible`, the default). Older backends ignore the parameter.
+`POST /v1/jobs/{id}/cancel` fails a job that is still
 queued; a job that has started processing keeps running so its result is cached. The authoritative status response includes the current `stage`,
 `message`, `progress`, monotonically increasing `revision`, UTC `updated_at`, and
 either a terminal `result` or `error`. Every transition changes the revision.
@@ -43,6 +46,14 @@ page. Auto-scans are therefore debounced, and image eligibility samples the
 browser's painted element stack. Only the top artwork image receives an overlay;
 covered base-page images remain hidden. Route-key changes destroy old overlays,
 cancel their polling, and invalidate per-element source ownership.
+
+With auto-translate on, `prefetch.js` derives the next pages from the furthest
+page on screen by incrementing the `_pN_` number in its `img-master` URL, which
+keeps the exact size variant and so the same content hash as the page shown
+later. It submits them only once no page on screen is still working, keeps each
+job alive with a 20-second poll, and stops after the CDN returns 404 past the
+last page. Page flips within a work keep its prefetched jobs; leaving the work
+cancels them.
 
 Each completed job returns the original image dimensions and ordered regions:
 
@@ -104,6 +115,7 @@ Each completed job returns the original image dimensions and ordered regions:
     "ollama_eval_ms": 7888.1,
     "translation_model": "translategemma:12b-it-q4_K_M",
     "translation_repair_count": 0,
+    "translation_prime_ms": 612.4,
     "translation_prompt_tokens": 184,
     "translation_output_tokens": 71,
     "translation_tokens_per_second": 19.4,
@@ -205,11 +217,13 @@ off the event loop, so blocked or failed diagnostics cannot conceal a terminal
 snapshot. A PNG fetch/decode failure is separately bounded to ten seconds in the
 extension and resolves to DOM regions with a non-blocking warning.
 
-`TranslationRunner` owns a one-permit semaphore around pipeline execution. This
-prevents auto-translate from running multiple CPU-heavy images at once. A cache
-hit that needs no rendering returns before the semaphore, so finished pages never
+`TranslationRunner` owns a single processing slot around pipeline execution. This
+prevents auto-translate from running multiple CPU-heavy images at once. Waiting
+jobs are ordered by priority (pages on screen before prefetched pages) and then
+by arrival; a running job is never interrupted. A cache
+hit that needs no rendering returns before the queue, so finished pages never
 wait behind queued work. Queued jobs report their position as `Waiting for N
-earlier page(s)`. When a job reaches the permit, it is skipped if it was
+earlier page(s)`. When a job reaches the slot, it is skipped if it was
 cancelled or if no client has polled it for 180 seconds. Successful results are persisted as versioned JSON plus a rendered PNG by
 a namespaced SHA-256 content hash and indexed by source URL in memory. Duplicate
 jobs that arrived while the first was running wait for it, then reuse both the
@@ -239,7 +253,12 @@ models lazily:
   numbered-marker template, deterministically normalizes one-edit katakana
   glossary near-matches without changing retained OCR diagnostics, injects
   relevant terminology, validates exact IDs, glossary spellings, and English completeness, and
-  retries deficient regions once before failing clearly.
+  retries deficient regions once before failing clearly. Every prompt begins
+  with the same fixed instructions. Before each page, a one-token raw
+  `/api/generate` request that ends at those instructions leaves a llama.cpp
+  context checkpoint inside the shared prefix, so the page prompt resumes from
+  it instead of re-reading them. Priming runs only when the model's chat
+  template is Gemma's, and a failed prime never fails the page.
 - Optional `cleanup` uses NumPy/Pillow for analysis and an isolated, bounded
   OpenCV subprocess for Telea inpainting, never loading OpenCV into PaddleOCR's
   process.

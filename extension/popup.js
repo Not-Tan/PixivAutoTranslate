@@ -2,12 +2,14 @@ const DEFAULT_SETTINGS = {
   backendUrl: "http://127.0.0.1:8000",
   autoTranslate: false,
   showTranslations: true,
+  prefetchPages: 2,
 };
 
 const fields = {
   backendUrl: document.querySelector("#backendUrl"),
   autoTranslate: document.querySelector("#autoTranslate"),
   showTranslations: document.querySelector("#showTranslations"),
+  prefetchPages: document.querySelector("#prefetchPages"),
 };
 const status = document.querySelector("#status");
 document.querySelector("#version").textContent =
@@ -29,6 +31,7 @@ async function save() {
     backendUrl: fields.backendUrl.value.trim().replace(/\/$/, ""),
     autoTranslate: fields.autoTranslate.checked,
     showTranslations: fields.showTranslations.checked,
+    prefetchPages: Number(fields.prefetchPages.value),
   };
   await chrome.storage.local.set(next);
   await notifyContent(next);
@@ -56,5 +59,6 @@ void chrome.storage.local.get(DEFAULT_SETTINGS).then((saved) => {
   fields.backendUrl.value = saved.backendUrl;
   fields.autoTranslate.checked = saved.autoTranslate;
   fields.showTranslations.checked = saved.showTranslations;
+  fields.prefetchPages.value = String(saved.prefetchPages);
   void chrome.storage.local.remove?.("translationMode");
 });

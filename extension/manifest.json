@@ -30,6 +30,7 @@
         "raster-loader.js",
         "job-watcher.js",
         "image-visibility.js",
+        "prefetch.js",
         "content-script.js"
       ],
       "run_at": "document_idle"

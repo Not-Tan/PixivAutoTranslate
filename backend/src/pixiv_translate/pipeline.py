@@ -292,6 +292,7 @@ class TranslationPipeline:
             translation_output_tokens=translation.timings.output_tokens,
             translation_tokens_per_second=translation.timings.tokens_per_second,
             translation_repair_count=translation.timings.repair_count,
+            translation_prime_ms=translation.timings.prime_ms,
             bubble_detection_ms=(
                 raster_timings.bubble_detection_ms if self.renderer else None
             ),

@@ -20,6 +20,7 @@ input[type="url"], select { width: 100%; border: 1px solid #ccd5e1; border-radiu
 .switch-row strong { font-size: 13px; }
 .switch-row small { color: #667085; font-size: 11px; }
 .switch-row input { width: 18px; height: 18px; accent-color: #0096fa; }
+.switch-row select { width: auto; padding: 6px 8px; }
 button { width: 100%; margin-top: 9px; border: 0; border-radius: 9px; padding: 10px 12px; background: #0096fa; color: white; font: 750 13px/1 system-ui, sans-serif; cursor: pointer; }
 button:hover { background: #087cc1; }
 output { display: block; min-height: 17px; margin-top: 9px; color: #526174; font-size: 11px; text-align: center; }

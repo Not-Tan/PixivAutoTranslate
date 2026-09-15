@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pixiv_translate.cache import ResultCache
 from pixiv_translate.models import PerformanceDiagnostics, TranslationResult
-from pixiv_translate.runner import JobAbandoned, TranslationRunner
+from pixiv_translate.runner import JobAbandoned, JobPriority, TranslationRunner
 
 
 def result_for(source_url: str | None) -> TranslationResult:
@@ -38,18 +38,20 @@ class FakePipeline:
         self.calls = 0
         self.active = 0
         self.max_active = 0
+        self.order: list[bytes] = []
 
     async def cache_identity(self):
         return "translategemma:12b-it-q4_K_M@fake-digest"
 
     async def process(
         self,
-        _image_bytes,
+        image_bytes,
         source_url,
         _on_progress,
         image_download_ms=None,
     ):
         self.calls += 1
+        self.order.append(image_bytes)
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         await asyncio.sleep(0.02)
@@ -410,6 +412,69 @@ class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(runner.jobs_ahead("third"), 2)
             pipeline.release.set()
             await asyncio.gather(running, second, third)
+
+    async def test_page_on_screen_runs_before_queued_prefetches(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = GatedPipeline()
+            runner = TranslationRunner(pipeline, ResultCache(directory, "test"))
+            # A prefetch already running is never interrupted.
+            running = asyncio.create_task(
+                runner.process(
+                    b"slow",
+                    None,
+                    ignore_progress,
+                    ticket="running",
+                    priority=JobPriority.PREFETCH,
+                )
+            )
+            await eventually(lambda: runner.is_processing("running"))
+            prefetches = [
+                asyncio.create_task(
+                    runner.process(
+                        page,
+                        None,
+                        ignore_progress,
+                        ticket=page,
+                        priority=JobPriority.PREFETCH,
+                    )
+                )
+                for page in (b"next-1", b"next-2")
+            ]
+            await eventually(lambda: runner.jobs_ahead(b"next-2") is not None)
+            on_screen = asyncio.create_task(
+                runner.process(b"on-screen", None, ignore_progress, ticket="on-screen")
+            )
+            await eventually(lambda: runner.jobs_ahead("on-screen") is not None)
+
+            self.assertEqual(runner.jobs_ahead("on-screen"), 1)
+            self.assertEqual(runner.jobs_ahead(b"next-1"), 2)
+            self.assertEqual(runner.jobs_ahead(b"next-2"), 3)
+            pipeline.release.set()
+            await asyncio.gather(running, on_screen, *prefetches)
+
+            self.assertEqual(
+                pipeline.order, [b"slow", b"on-screen", b"next-1", b"next-2"]
+            )
+
+    async def test_waiter_cancelled_as_its_turn_arrives_passes_the_slot_on(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runner = TranslationRunner(FakePipeline(), ResultCache(directory, "test"))
+            await runner._wait_for_turn("running", JobPriority.VISIBLE)
+            handed = asyncio.create_task(
+                runner._wait_for_turn("handed", JobPriority.VISIBLE)
+            )
+            following = asyncio.create_task(
+                runner._wait_for_turn("following", JobPriority.VISIBLE)
+            )
+            await eventually(lambda: runner.jobs_ahead("following") is not None)
+
+            runner._hand_over()  # "running" finishes and the slot goes to "handed"...
+            handed.cancel()  # ...whose job is cancelled before it can resume.
+
+            with self.assertRaises(asyncio.CancelledError):
+                await handed
+            await asyncio.wait_for(following, 1)
+            self.assertIsNone(runner.jobs_ahead("following"))
 
 
 if __name__ == "__main__":

@@ -255,13 +255,89 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(instance, "_post_json", side_effect=fake_post), patch.object(
             instance,
-            "_refresh_model_digest",
+            "_refresh_model_info",
         ):
             await instance.prewarm()
 
         self.assertEqual(captured[0]["options"]["num_ctx"], instance.CONTEXT)
         self.assertEqual(captured[0]["keep_alive"], "30m")
         self.assertEqual(captured[0]["model"], MODEL)
+
+    def test_every_prompt_begins_with_the_reusable_instructions(self) -> None:
+        subaru = "スバル"
+        glossary = TranslationGlossary([GlossaryEntry(subaru, "Subaru")])
+        instance = OllamaTranslator(model=MODEL, glossary=glossary)
+        instructions = instance._instructions()
+
+        page = instance._quality_payload([(0, FOREST)])["messages"][0]["content"]
+        self.assertEqual(
+            page,
+            f"{instructions} Please translate the following Japanese text into "
+            f"English:\n\n\n[0] {FOREST}",
+        )
+        for items, repair in (([(0, FOREST)], True), ([(0, subaru)], False)):
+            with self.subTest(repair=repair):
+                prompt = instance._quality_payload(items, repair=repair)
+                self.assertTrue(
+                    prompt["messages"][0]["content"].startswith(f"{instructions} ")
+                )
+
+    async def test_each_page_primes_the_instructions_before_translating(self) -> None:
+        instance = translator()
+        instance._instruction_header = "<start_of_turn>user\n"
+        calls = []
+
+        def fake_post(path, payload):
+            calls.append((path, payload))
+            if path == "/api/generate":
+                return {"response": ""}
+            return response("[0] The forest.")
+
+        with patch.object(instance, "_post_json", side_effect=fake_post):
+            output = await instance.translate([FOREST])
+
+        self.assertEqual([path for path, _payload in calls], ["/api/generate", "/api/chat"])
+        prime = calls[0][1]
+        self.assertTrue(prime["raw"])
+        self.assertEqual(
+            prime["prompt"], f"<start_of_turn>user\n{instance._instructions()}"
+        )
+        self.assertEqual(prime["options"]["num_predict"], 1)
+        self.assertEqual(prime["options"]["num_ctx"], instance.CONTEXT)
+        self.assertEqual(prime["keep_alive"], "30m")
+        self.assertEqual(output.texts, ["The forest."])
+        self.assertIsNotNone(output.timings.prime_ms)
+
+    async def test_failed_priming_never_fails_the_page(self) -> None:
+        instance = translator()
+        instance._instruction_header = "<start_of_turn>user\n"
+
+        def fake_post(path, _payload):
+            if path == "/api/generate":
+                raise RuntimeError("Could not reach Ollama")
+            return response("[0] The forest.")
+
+        with patch.object(instance, "_post_json", side_effect=fake_post):
+            output = await instance.translate([FOREST])
+
+        self.assertEqual(output.texts, ["The forest."])
+        self.assertIsNone(output.timings.prime_ms)
+
+    def test_only_gemma_chat_templates_are_primed(self) -> None:
+        gemma = '{{- if eq .Role "user" }}<start_of_turn>user\n{{ .Content }}<end_of_turn>'
+        for template, expected in ((gemma, "<start_of_turn>user\n"), ("{{ .Prompt }}", None)):
+            with self.subTest(template=template):
+                instance = OllamaTranslator(model=MODEL)
+                with patch.object(
+                    instance,
+                    "_get_json",
+                    return_value={"models": [{"name": MODEL, "digest": "sha256:x"}]},
+                ), patch.object(
+                    instance, "_post_json", return_value={"template": template}
+                ):
+                    instance._refresh_model_info()
+
+                self.assertEqual(instance._instruction_header, expected)
 
     async def test_glossary_is_prompted_and_missing_required_name_is_repaired(self) -> None:
         subaru = "\u30b9\u30d0\u30eb"

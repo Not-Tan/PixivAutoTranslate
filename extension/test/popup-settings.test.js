@@ -21,6 +21,7 @@ const fields = {
   "#backendUrl": new FakeField(),
   "#autoTranslate": new FakeField(),
   "#showTranslations": new FakeField(),
+  "#prefetchPages": new FakeField(),
   "#status": new FakeField(),
   "#version": new FakeField(),
   "#translateVisible": new FakeField(),
@@ -44,7 +45,9 @@ global.chrome = {
   },
   storage: {
     local: {
-      get: async () => ({
+      // Like chrome.storage, fill keys that were never saved from the defaults.
+      get: async (defaults) => ({
+        ...defaults,
         backendUrl: "http://127.0.0.1:8000",
         autoTranslate: true,
         showTranslations: true,
@@ -73,7 +76,13 @@ require("../popup.js");
 
   assert.equal("translationMode" in persisted, false);
   assert.equal(fields["#status"].textContent, "Saved");
-  console.log("popup-settings: single-mode settings and version cases passed");
+
+  assert.equal(fields["#prefetchPages"].value, "2");
+  fields["#prefetchPages"].value = "1";
+  fields["#prefetchPages"].dispatch("change");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(persisted.prefetchPages, 1);
+  console.log("popup-settings: single-mode, prefetch, and version cases passed");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

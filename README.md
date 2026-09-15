@@ -88,7 +88,8 @@ The API starts at `http://127.0.0.1:8000`. Check
    artwork.
 
 Auto-translation is off by default. The mock backend returns a clearly labeled
-demo region.
+demo region. With auto-translate on, **Translate ahead** (two pages by default)
+prepares the next pages of the work while you read the current one.
 
 ## Enable local OCR and translation
 
@@ -212,6 +213,16 @@ normalized to ASCII before validation and typesetting.
 Deficient regions are retried once; a second malformed, Japanese, tofu-box, or
 incomplete result fails clearly instead of being attached to the wrong box.
 
+Every prompt starts with the same fixed instructions (about 90 tokens), and
+reading them used to take 7–9 seconds per page on CPU. Gemma's sliding-window
+cache can resume only from a snapshot taken four tokens before the end of an
+earlier prompt, which pages never share. Before each page, the backend
+therefore sends a one-token raw request that stops at the instructions, which
+leaves a snapshot every page prompt can reuse. That costs about half a second
+and cuts prompt reading to 1–2 seconds for a typical page. Everything
+page-specific (retry notes, glossary terms, the text) follows the instructions,
+and priming is skipped for models whose chat template is not Gemma's.
+
 `backend/glossary.json` is the editable Japanese-to-English terminology source.
 Only terms relevant to the current page are added to the prompt. Exact terms and
 one-character katakana OCR near-matches must use the configured English spelling;
@@ -260,6 +271,13 @@ configuration problems can still be inspected.
 - One expensive image pipeline runs at a time. Additional auto-translate jobs
   remain queued instead of competing for CPU and memory, and report how many
   earlier pages they are waiting for. Already translated pages skip the queue.
+- With auto-translate on, the extension submits the next pages of the work
+  (`_pN_` in the image URL, up to the **Translate ahead** setting) once every
+  page on screen has finished. They are queued with `priority=prefetch`, so any
+  page on screen runs before them; only a prefetched page that is already
+  processing can make it wait. Reaching a prepared page is a cache hit. The
+  extension stops at the work's last page (a 404 from the image CDN) and cancels
+  queued pages when you leave the work.
 - Queued pages the browser no longer needs are dropped: the extension cancels
   them when their image leaves the page or the route changes, and the backend
   skips any queued job whose status nobody has requested for 180 seconds (a
@@ -323,7 +341,8 @@ node --test extension/test/*.test.js
 Every completed real or mock job records cache status and millisecond timings for
 cache lookup, image download, image decoding, OCR model loading, detection,
 recognition, OCR overhead, Manga OCR model loading/inference,
-translation model/digest, repair count, prompt/output token counts, generation throughput,
+translation model/digest, repair count, instruction priming time, prompt/output
+token counts, generation throughput,
 Ollama model loading/prompt evaluation/generation, and the complete
 backend pipeline. Raster jobs additionally time bubble detection, mask creation,
 cleanup, typesetting, and PNG encoding. Diagnostics also expose the resized

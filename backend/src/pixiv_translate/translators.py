@@ -27,6 +27,7 @@ class TranslationTimings:
     output_tokens: int | None = None
     tokens_per_second: float | None = None
     repair_count: int = 0
+    prime_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,9 @@ class OllamaTranslator:
     _REPEATED_UNIT = re.compile(r"(.{1,3}?)\1+")
     _ENGLISH_TOKEN = re.compile(r"[A-Za-z0-9]")
     _TOFU = re.compile(r"[\u25a1\ufffd]")
+    # The chat template renders each user prompt right after this header.
+    _GEMMA_USER_HEADER = "<start_of_turn>user\n"
+    _GEMMA_USER_TURN = re.compile(r"<start_of_turn>user\n\{\{ ?\.Content ?\}\}")
 
     def __init__(
         self,
@@ -108,13 +112,15 @@ class OllamaTranslator:
         self.keep_alive = keep_alive.strip()
         self.glossary = glossary or TranslationGlossary()
         self._digest: str | None = None
+        # Known once the model's chat template is confirmed to be Gemma's.
+        self._instruction_header: str | None = None
 
     async def prewarm(self) -> None:
         await asyncio.to_thread(self._prewarm_request)
 
     async def cache_identity(self) -> str:
         if self._digest is None:
-            await asyncio.to_thread(self._refresh_model_digest)
+            await asyncio.to_thread(self._refresh_model_info)
         if not self._digest:
             raise RuntimeError(
                 f'Ollama model "{self.model}" is not installed. '
@@ -134,6 +140,7 @@ class OllamaTranslator:
             )
 
         started = perf_counter()
+        prime_ms = await self._prime_instructions()
         responses: list[dict] = []
         expected_ids = list(range(len(ordered_text)))
         repair_count = 0
@@ -210,7 +217,7 @@ class OllamaTranslator:
 
         if self._digest is None:
             try:
-                await asyncio.to_thread(self._refresh_model_digest)
+                await asyncio.to_thread(self._refresh_model_info)
             except RuntimeError:
                 pass
 
@@ -236,6 +243,7 @@ class OllamaTranslator:
                     else None
                 ),
                 repair_count=repair_count,
+                prime_ms=prime_ms,
             ),
         )
 
@@ -259,11 +267,6 @@ class OllamaTranslator:
             f"[{identifier}] {self.glossary.normalize_source(text)}"
             for identifier, text in indexed_text
         )
-        target_code = (
-            "en"
-            if self.target_language.lower() == "english"
-            else self.target_language.lower()
-        )
         completeness = (
             "The previous translation was incomplete or left Japanese characters. "
             if repair
@@ -272,17 +275,10 @@ class OllamaTranslator:
         glossary_block = self.glossary.prompt_block(
             text for _identifier, text in indexed_text
         )
+        # Everything that varies per request follows the fixed instructions,
+        # which lets Ollama reuse them (see _prime_request).
         prompt = (
-            f"You are a professional Japanese (ja) to {self.target_language} "
-            f"({target_code}) translator. {completeness}Translate every numbered "
-            "region faithfully and completely. Preserve every clause, speaker "
-            "intention, name, honorific, sound effect, and tone. Do not summarize, "
-            "shorten, invent, or omit information. Transliterate Japanese names "
-            "phonetically. Preserve each [number] marker exactly once and place its "
-            f"complete {self.target_language} translation after it. "
-            f"Produce only the marked {self.target_language} translations, without "
-            "explanations or commentary. "
-            f"{glossary_block}"
+            f"{self._instructions()} {completeness}{glossary_block}"
             "Please translate the following Japanese "
             f"text into {self.target_language}:\n\n\n{marked}"
         )
@@ -294,16 +290,76 @@ class OllamaTranslator:
             "options": {"temperature": 0, "num_ctx": self.CONTEXT},
         }
 
+    def _instructions(self) -> str:
+        """The fixed start of every prompt; per-request text must never enter it."""
+        target_code = (
+            "en"
+            if self.target_language.lower() == "english"
+            else self.target_language.lower()
+        )
+        return (
+            f"You are a professional Japanese (ja) to {self.target_language} "
+            f"({target_code}) translator. Translate every numbered "
+            "region faithfully and completely. Preserve every clause, speaker "
+            "intention, name, honorific, sound effect, and tone. Do not summarize, "
+            "shorten, invent, or omit information. Transliterate Japanese names "
+            "phonetically. Preserve each [number] marker exactly once and place its "
+            f"complete {self.target_language} translation after it. "
+            f"Produce only the marked {self.target_language} translations, without "
+            "explanations or commentary."
+        )
+
+    async def _prime_instructions(self) -> float | None:
+        if self._instruction_header is None:
+            return None
+        started = perf_counter()
+        primed = await asyncio.to_thread(self._prime_request)
+        return (perf_counter() - started) * 1000 if primed else None
+
+    def _prime_request(self) -> bool:
+        """Leave Ollama a reusable snapshot of the fixed instructions.
+
+        Gemma's sliding-window cache resumes only from a snapshot taken four
+        tokens before the end of an earlier prompt, and page prompts differ
+        there. A raw prompt that stops at the instructions puts the snapshot
+        inside the prefix every page shares, so a page processes only its own
+        text. Each reuse moves the snapshot back a token, so every page primes
+        again first; that costs about half a second.
+        """
+        if self._instruction_header is None:
+            return False
+        try:
+            self._post_json(
+                "/api/generate",
+                {
+                    "model": self.model,
+                    "prompt": f"{self._instruction_header}{self._instructions()}",
+                    "raw": True,
+                    "stream": False,
+                    "keep_alive": self.keep_alive,
+                    # num_ctx must match page requests, or Ollama reloads the model.
+                    "options": {
+                        "temperature": 0,
+                        "num_ctx": self.CONTEXT,
+                        "num_predict": 1,
+                    },
+                },
+            )
+        except (OSError, RuntimeError, ValueError):
+            # Priming only saves time; every page prompt works without it.
+            return False
+        return True
+
     def _prewarm_request(self) -> dict:
-        response = self._post_json(
+        try:
+            self._refresh_model_info()
+        except RuntimeError:
+            pass
+        self._prime_request()
+        return self._post_json(
             "/api/chat",
             self._quality_payload([(0, "\u6e96\u5099")]),
         )
-        try:
-            self._refresh_model_digest()
-        except RuntimeError:
-            pass
-        return response
 
     @classmethod
     def _parse_marked(
@@ -423,7 +479,7 @@ class OllamaTranslator:
             for character in text
         )
 
-    def _refresh_model_digest(self) -> None:
+    def _refresh_model_info(self) -> None:
         payload = self._get_json("/api/tags")
         models = payload.get("models", [])
         if not isinstance(models, list):
@@ -436,11 +492,25 @@ class OllamaTranslator:
             digest = str(item.get("digest") or "")
             if name == self.model and digest:
                 self._digest = digest
+                self._instruction_header = self._detect_instruction_header()
                 return
         raise RuntimeError(
             f'Ollama model "{self.model}" is not installed. '
             f"Run: ollama pull {self.model}"
         )
+
+    def _detect_instruction_header(self) -> str | None:
+        """Priming must reproduce the exact tokens the chat template writes
+        before a prompt; other templates are left unprimed."""
+        try:
+            template = self._post_json("/api/show", {"model": self.model}).get(
+                "template"
+            )
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if isinstance(template, str) and self._GEMMA_USER_TURN.search(template):
+            return self._GEMMA_USER_HEADER
+        return None
 
     @staticmethod
     def _sum_counts(responses: list[dict], key: str) -> int | None:

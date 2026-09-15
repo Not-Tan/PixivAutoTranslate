@@ -2,6 +2,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   backendUrl: "http://127.0.0.1:8000",
   autoTranslate: false,
   showTranslations: true,
+  prefetchPages: 2,
 });
 const PROTOCOL_VERSION = 3;
 const PROTOCOL_MISMATCH_MESSAGE =
@@ -18,14 +19,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
 
-  submitImage(message.imageUrl)
+  submitImage(message.imageUrl, message.priority)
     .then((job) => sendResponse({ ok: true, job }))
-    .catch((error) => sendResponse({ ok: false, error: error.message }));
+    .catch((error) =>
+      sendResponse({ ok: false, error: error.message, status: error.status })
+    );
 
   return true;
 });
 
-async function submitImage(imageUrl) {
+async function submitImage(imageUrl, priority = "visible") {
   const url = new URL(imageUrl);
   if (url.protocol !== "https:" || url.hostname !== "i.pximg.net") {
     throw new Error("Only HTTPS images from the Pixiv image CDN are accepted.");
@@ -40,7 +43,10 @@ async function submitImage(imageUrl) {
     cache: "force-cache",
   });
   if (!imageResponse.ok) {
-    throw new Error(`Pixiv image fetch failed (${imageResponse.status}).`);
+    // A 404 past the last page tells the prefetcher where a work ends.
+    const error = new Error(`Pixiv image fetch failed (${imageResponse.status}).`);
+    error.status = imageResponse.status;
+    throw error;
   }
 
   const image = await imageResponse.blob();
@@ -48,6 +54,7 @@ async function submitImage(imageUrl) {
   const endpoint = new URL("/v1/jobs", `${backend}/`);
   endpoint.searchParams.set("source_url", url.href);
   endpoint.searchParams.set("download_ms", downloadMs.toFixed(3));
+  if (priority === "prefetch") endpoint.searchParams.set("priority", "prefetch");
 
   const jobResponse = await fetch(endpoint.href, {
     method: "POST",

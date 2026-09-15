@@ -36,6 +36,7 @@ global.chrome = {
 
 global.fetch = async (url) => {
   const value = String(url);
+  if (value.includes("_p99_")) return { ok: false, status: 404 };
   if (value.startsWith("https://i.pximg.net/")) {
     return {
       ok: true,
@@ -72,6 +73,25 @@ require("../service-worker.js");
   });
   assert.equal(reply.ok, true);
   assert.equal(submittedUrl.searchParams.has("translation_mode"), false);
+  assert.equal(submittedUrl.searchParams.has("priority"), false);
+
+  const submit = (message) =>
+    new Promise((resolve) => messageListener(message, {}, resolve));
+  const prefetched = await submit({
+    type: "PIXIV_AT_SUBMIT_IMAGE",
+    imageUrl: "https://i.pximg.net/img-master/img/2026/01/01/00/00/00/1_p1_master1200.jpg",
+    priority: "prefetch",
+  });
+  assert.equal(prefetched.ok, true);
+  assert.equal(submittedUrl.searchParams.get("priority"), "prefetch");
+
+  const pastLastPage = await submit({
+    type: "PIXIV_AT_SUBMIT_IMAGE",
+    imageUrl: "https://i.pximg.net/img-master/img/2026/01/01/00/00/00/1_p99_master1200.jpg",
+    priority: "prefetch",
+  });
+  assert.equal(pastLastPage.ok, false);
+  assert.equal(pastLastPage.status, 404);
 
   const popup = fs.readFileSync(
     path.join(__dirname, "..", "popup.html"),

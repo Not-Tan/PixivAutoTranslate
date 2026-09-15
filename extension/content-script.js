@@ -2,6 +2,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   backendUrl: "http://127.0.0.1:8000",
   autoTranslate: false,
   showTranslations: true,
+  prefetchPages: 2,
 });
 
 const controllers = new Map();
@@ -10,6 +11,20 @@ let processedImages = new WeakMap();
 let settings = { ...DEFAULT_SETTINGS };
 let scanTimer = null;
 let activeRoute = globalThis.PixivAutoTranslateVisibility.routeKey();
+const prefetcher = globalThis.PixivAutoTranslatePrefetch.createPrefetcher({
+  submit: (imageUrl) =>
+    chrome.runtime.sendMessage({
+      type: "PIXIV_AT_SUBMIT_IMAGE",
+      imageUrl,
+      priority: "prefetch",
+    }),
+  watch: (job, pollIntervalMs) =>
+    globalThis.PixivAutoTranslateJobs.createJobWatcher({
+      backendUrl: settings.backendUrl.replace(/\/$/, ""),
+      job,
+      pollIntervalMs,
+    }),
+});
 
 class ImageOverlay {
   constructor(image) {
@@ -17,6 +32,7 @@ class ImageOverlay {
     this.rasterObjectUrl = null;
     this.jobWatcher = null;
     this.jobToken = 0;
+    this.submittingToken = null;
     this.route = activeRoute;
     this.host = document.createElement("div");
     this.host.dataset.pixivAutoTranslate = "overlay";
@@ -197,6 +213,10 @@ class ImageOverlay {
     );
   }
 
+  isWorking() {
+    return this.submittingToken !== null || this.jobWatcher !== null;
+  }
+
   fitRegions() {
     for (const node of this.root.querySelectorAll(".region")) {
       const textNode = node.querySelector(".region-text");
@@ -240,6 +260,7 @@ async function translateImage(image, force = false) {
   overlay.status.className = "status";
   overlay.status.textContent = "Fetching source image...";
   const jobToken = overlay.beginJob();
+  overlay.submittingToken = jobToken;
 
   let response;
   try {
@@ -254,6 +275,8 @@ async function translateImage(image, force = false) {
       );
     }
     return;
+  } finally {
+    if (overlay.submittingToken === jobToken) overlay.submittingToken = null;
   }
 
   if (!overlay.isCurrentJob(jobToken)) return;
@@ -288,11 +311,13 @@ function watchJob(job, overlay, jobToken) {
         ? `${backend}${job.rendered_url}`
         : null;
       void overlay.render(result, renderedUrl, jobToken);
+      prefetchUpcomingPages();
     },
     onFailed(message) {
       if (!overlay.isCurrentJob(jobToken) || overlay.jobWatcher !== watcher) return;
       overlay.clearJobWatcher(jobToken, watcher);
       overlay.fail(message || "Translation failed.");
+      prefetchUpcomingPages();
     },
   });
   overlay.installJobWatcher(jobToken, watcher);
@@ -349,15 +374,36 @@ function isCandidate(image, imageUrl) {
   return width >= 400 && height >= 400;
 }
 
+function exposedArtwork() {
+  return [...document.images].filter(
+    (image) =>
+      isCandidate(image, image.currentSrc || image.src) &&
+      globalThis.PixivAutoTranslateVisibility.isImageExposed(
+        image,
+        image.getBoundingClientRect()
+      )
+  );
+}
+
 function scanVisible(force = false) {
-  for (const image of document.images) {
-    const rect = image.getBoundingClientRect();
-    const visible = globalThis.PixivAutoTranslateVisibility.isImageExposed(
-      image,
-      rect
-    );
-    if (visible) void translateImage(image, force);
+  for (const image of exposedArtwork()) void translateImage(image, force);
+}
+
+function prefetchUpcomingPages() {
+  const pagesAhead = settings.autoTranslate ? Number(settings.prefetchPages) || 0 : 0;
+  if (pagesAhead <= 0) {
+    prefetcher.cancelAll();
+    return;
   }
+  // Pages on screen come first; prefetching resumes once they are done.
+  for (const overlay of controllers.values()) {
+    if (overlay.isWorking()) return;
+  }
+  prefetcher.update({
+    workId: globalThis.PixivAutoTranslatePrefetch.workIdFromRoute(),
+    visibleUrls: exposedArtwork().map((image) => image.currentSrc || image.src),
+    pagesAhead,
+  });
 }
 
 function scheduleScan() {
@@ -365,6 +411,7 @@ function scheduleScan() {
   scanTimer = setTimeout(() => {
     scanTimer = null;
     if (settings.autoTranslate) scanVisible();
+    prefetchUpcomingPages();
   }, AUTO_SCAN_DEBOUNCE_MS);
 }
 
@@ -374,6 +421,8 @@ function reconcileRoute() {
   activeRoute = nextRoute;
   processedImages = new WeakMap();
   for (const overlay of [...controllers.values()]) overlay.destroy();
+  // Page flips within a work keep its prefetched pages; leaving it drops them.
+  prefetcher.followWork(globalThis.PixivAutoTranslatePrefetch.workIdFromRoute());
   scheduleScan();
 }
 
@@ -390,7 +439,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   } else if (message?.type === "PIXIV_AT_SETTINGS_CHANGED") {
     settings = { ...settings, ...message.settings };
     controllers.forEach((overlay) => overlay.updatePosition());
-    if (settings.autoTranslate) scheduleScan();
+    // Also cancels prefetched pages when auto-translate or prefetching is off.
+    scheduleScan();
     sendResponse({ ok: true });
   }
 });
