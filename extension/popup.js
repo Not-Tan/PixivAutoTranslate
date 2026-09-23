@@ -11,7 +11,27 @@ const fields = {
   showTranslations: document.querySelector("#showTranslations"),
   prefetchPages: document.querySelector("#prefetchPages"),
 };
+const translateAll = document.querySelector("#translateAll");
 const status = document.querySelector("#status");
+const BATCH_REASONS = {
+  "no-image": "Open a multi-page artwork page.",
+  "no-work": "Open a Pixiv artwork page first.",
+  "single-page": "This work has a single page.",
+  "unsupported-image": "This artwork cannot be translated page by page.",
+  "already-running": "Already translating this work.",
+};
+// A message about something the user just did outranks the polled hint.
+let holdStatusUntil = 0;
+
+function setStatus(text) {
+  status.textContent = text;
+  holdStatusUntil = Date.now() + 3_000;
+}
+
+function setHint(text) {
+  if (Date.now() < holdStatusUntil) return;
+  status.textContent = text;
+}
 document.querySelector("#version").textContent =
   `Version ${chrome.runtime.getManifest().version} | protocol 3`;
 
@@ -26,6 +46,50 @@ async function notifyContent(settings) {
   await chrome.tabs.sendMessage(tab.id, { type: "PIXIV_AT_SETTINGS_CHANGED", settings }).catch(() => {});
 }
 
+async function pixivTab() {
+  const tab = await activeTab();
+  return tab?.id && tab.url?.startsWith("https://www.pixiv.net/") ? tab : null;
+}
+
+async function sendToTab(message) {
+  const tab = await pixivTab();
+  if (!tab) return null;
+  try {
+    return await chrome.tabs.sendMessage(tab.id, message);
+  } catch (_error) {
+    return null;
+  }
+}
+
+// Returns the hint that belongs under the button for this state.
+function describeBatch(reply) {
+  if (!reply) {
+    translateAll.disabled = true;
+    translateAll.textContent = "Translate all pages";
+    delete translateAll.dataset.running;
+    return BATCH_REASONS["no-work"];
+  }
+  const { state, work } = reply;
+  if (state.active) {
+    translateAll.disabled = false;
+    translateAll.dataset.running = "true";
+    translateAll.textContent = state.total
+      ? `Stop (${state.settled} / ${state.total})`
+      : `Stop (${state.settled})`;
+    return "";
+  }
+  delete translateAll.dataset.running;
+  translateAll.textContent =
+    work.ok && work.total ? `Translate all ${work.total} pages` : "Translate all pages";
+  const blocked = !work.ok ? work.reason : work.total === 1 ? "single-page" : null;
+  translateAll.disabled = blocked !== null;
+  return blocked === null ? "" : BATCH_REASONS[blocked] || "";
+}
+
+async function refreshBatch() {
+  setHint(describeBatch(await sendToTab({ type: "PIXIV_AT_BATCH_STATUS" })));
+}
+
 async function save() {
   const next = {
     backendUrl: fields.backendUrl.value.trim().replace(/\/$/, ""),
@@ -35,7 +99,7 @@ async function save() {
   };
   await chrome.storage.local.set(next);
   await notifyContent(next);
-  status.textContent = "Saved";
+  setStatus("Saved");
 }
 
 for (const field of Object.values(fields)) field.addEventListener("change", () => void save());
@@ -44,16 +108,40 @@ document.querySelector("#translateVisible").addEventListener("click", async () =
   await save();
   const tab = await activeTab();
   if (!tab?.id || !tab.url?.startsWith("https://www.pixiv.net/")) {
-    status.textContent = "Open a Pixiv page first.";
+    setStatus("Open a Pixiv page first.");
     return;
   }
   try {
     await chrome.tabs.sendMessage(tab.id, { type: "PIXIV_AT_TRANSLATE_VISIBLE" });
-    status.textContent = "Translation requested.";
+    setStatus("Translation requested.");
   } catch (_error) {
-    status.textContent = "Reload this Pixiv tab, then try again.";
+    setStatus("Reload this Pixiv tab, then try again.");
   }
 });
+
+translateAll.addEventListener("click", async () => {
+  await save();
+  const running = translateAll.dataset.running === "true";
+  const reply = await sendToTab({
+    type: running ? "PIXIV_AT_BATCH_STOP" : "PIXIV_AT_BATCH_START",
+  });
+  if (!reply) {
+    setStatus("Reload this Pixiv tab, then try again.");
+  } else if (running) {
+    // The page already processing finishes into the cache; only queued ones drop.
+    setStatus("Stopping after the current page.");
+  } else if (reply.ok) {
+    setStatus(
+      reply.total ? `Translating ${reply.total} pages.` : "Translating this work."
+    );
+  } else {
+    setStatus(BATCH_REASONS[reply.reason] || "Cannot translate this work.");
+  }
+  await refreshBatch();
+});
+
+void refreshBatch();
+setInterval(() => void refreshBatch(), 1_000);
 
 void chrome.storage.local.get(DEFAULT_SETTINGS).then((saved) => {
   fields.backendUrl.value = saved.backendUrl;

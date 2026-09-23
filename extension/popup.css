@@ -23,4 +23,10 @@ input[type="url"], select { width: 100%; border: 1px solid #ccd5e1; border-radiu
 .switch-row select { width: auto; padding: 6px 8px; }
 button { width: 100%; margin-top: 9px; border: 0; border-radius: 9px; padding: 10px 12px; background: #0096fa; color: white; font: 750 13px/1 system-ui, sans-serif; cursor: pointer; }
 button:hover { background: #087cc1; }
+button + button { margin-top: 6px; }
+button.secondary { background: white; color: #0f75bd; box-shadow: inset 0 0 0 1px #ccd5e1; }
+button.secondary:hover { background: #eef4fb; }
+button[data-running="true"] { background: #b42318; }
+button[data-running="true"]:hover { background: #912018; }
+button:disabled, button:disabled:hover { background: #dde4ed; color: #8b97a8; box-shadow: none; cursor: default; }
 output { display: block; min-height: 17px; margin-top: 9px; color: #526174; font-size: 11px; text-align: center; }

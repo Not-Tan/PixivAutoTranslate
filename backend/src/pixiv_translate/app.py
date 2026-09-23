@@ -17,7 +17,7 @@ from .cache import ResultCache
 from .config import Settings
 from .factory import build_pipeline
 from .job_logging import configure_job_logger
-from .jobs import JobStore
+from .jobs import TERMINAL_STAGES, JobStore
 from .models import JobAccepted, JobSnapshot, JobStage
 from .protocol import BACKEND_VERSION, CACHE_PIPELINE_REVISION, PROTOCOL_VERSION
 from .runner import JobAbandoned, JobPriority, RunOutcome, TranslationRunner
@@ -26,7 +26,6 @@ from .runner import JobAbandoned, JobPriority, RunOutcome, TranslationRunner
 # A queued job whose status nobody has requested for this long belongs to a
 # closed tab. Chrome throttles polling in hidden tabs to about once a minute.
 ABANDONED_JOB_SECONDS = 180.0
-TERMINAL_STAGES = frozenset({JobStage.COMPLETED, JobStage.FAILED})
 
 settings = Settings.from_env()
 MAX_IMAGE_BYTES = settings.max_image_mb * 1024 * 1024
@@ -111,6 +110,7 @@ async def health() -> dict[str, object]:
         "raster_rendering_enabled": settings.raster_rendering_enabled,
         "prewarm": prewarm_status,
         "processing_limit": 1,
+        "retained_jobs": store.retained(),
     }
 
 

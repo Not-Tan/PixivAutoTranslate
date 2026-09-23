@@ -91,6 +91,11 @@ Auto-translation is off by default. The mock backend returns a clearly labeled
 demo region. With auto-translate on, **Translate ahead** (two pages by default)
 prepares the next pages of the work while you read the current one.
 
+For a long work, **Translate all pages** prepares every page in one action. The
+button names the page count, and an on-page chip reports progress and stops the
+run. It needs no settings and works with auto-translate off, so you can prepare
+a whole work now and read it later.
+
 ## Enable local OCR and translation
 
 PaddleOCR is an optional dependency because its first installation and model
@@ -278,6 +283,18 @@ configuration problems can still be inspected.
   processing can make it wait. Reaching a prepared page is a cache hit. The
   extension stops at the work's last page (a 404 from the image CDN) and cancels
   queued pages when you leave the work.
+- **Translate all pages** covers a whole work, starting at the page on screen
+  and wrapping to the start. It keeps three pages submitted at a time rather
+  than queueing them all, so a long work does not flood the image CDN or hold
+  every page's bytes in backend memory at once. Its pages also use
+  `priority=prefetch`, so scrolling to an untranslated page still preempts them.
+  The page count comes from the artwork page itself, falling back to Pixiv's
+  page listing and then to stopping at the first 404. Stopping a run drops the
+  pages still queued; the page already being processed finishes into the cache.
+- Finished jobs are forgotten after 900 seconds without a poll, and never more
+  than 64 are kept, so translating a hundred pages does not retain a hundred
+  rendered PNGs until the next restart. Queued and processing jobs are never
+  dropped. `GET /health` reports the retained counts.
 - Queued pages the browser no longer needs are dropped: the extension cancels
   them when their image leaves the page or the route changes, and the backend
   skips any queued job whose status nobody has requested for 180 seconds (a

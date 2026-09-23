@@ -21,17 +21,28 @@
     return match && match[1] === workId ? Number(match[2]) : null;
   }
 
+  // Rewrites a page URL to another page of the same work. The size variant is
+  // preserved, so the rewritten page has the bytes, and the cache entry, the
+  // reader loads later.
+  function pageUrlFor(imageUrl, workId, pageNumber) {
+    const page = pageOf(imageUrl, workId);
+    if (page === null || !Number.isInteger(pageNumber) || pageNumber < 0) {
+      return null;
+    }
+    const target = new URL(imageUrl);
+    target.pathname = target.pathname.replace(
+      `/${workId}_p${page}_`,
+      `/${workId}_p${pageNumber}_`
+    );
+    return target.href;
+  }
+
   function nextPageUrls(imageUrl, workId, count) {
     const page = pageOf(imageUrl, workId);
     if (page === null) return [];
-    return Array.from({ length: count }, (_, offset) => {
-      const next = new URL(imageUrl);
-      next.pathname = next.pathname.replace(
-        `/${workId}_p${page}_`,
-        `/${workId}_p${page + offset + 1}_`
-      );
-      return next.href;
-    });
+    return Array.from({ length: count }, (_, offset) =>
+      pageUrlFor(imageUrl, workId, page + offset + 1)
+    );
   }
 
   // submit(url) resolves to the service worker's reply ({ ok, job } or
@@ -100,6 +111,7 @@
     createPrefetcher,
     nextPageUrls,
     pageOf,
+    pageUrlFor,
     workIdFromRoute,
   });
 })();

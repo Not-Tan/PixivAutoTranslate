@@ -55,6 +55,27 @@ job alive with a 20-second poll, and stops after the CDN returns 404 past the
 last page. Page flips within a work keep its prefetched jobs; leaving the work
 cancels them.
 
+**Translate all pages** in the popup runs the same machinery over a whole work.
+`batch.js` orders the pages from the one on screen and wraps to the start, then
+keeps at most three submissions outstanding, starting the next as each finishes.
+The window matters: `POST /v1/jobs` has no admission control, so every
+outstanding job pins a copy of the image in backend memory and costs a CDN
+fetch, while more than one keeps the next image already downloaded when the
+single processing slot frees. Batch pages are submitted at `priority=prefetch`,
+so the page on screen still preempts them and reading stays responsive; an
+active run supersedes the lookahead prefetcher, which would otherwise submit the
+same pages. The page count comes from the `meta#meta-preload-data` tag when it
+still names the work being read, otherwise from
+`/ajax/illust/{id}/pages`; page *URLs* are still derived by incrementing `_pN_`
+on the displayed image, because that is what guarantees the bytes, and so the
+cache entry, match what the reader loads later. Without a count the run scans
+forward until the CDN returns 404, then sweeps the pages the reader has already
+passed. Its jobs poll every 1.5 seconds rather than the prefetcher's 20, because
+the window only refills when a poll observes a terminal stage, and a work of
+cached pages would otherwise crawl. An in-page chip reports progress and stops
+the run; a page already processing when it is stopped still finishes into the
+cache.
+
 Each completed job returns the original image dimensions and ordered regions:
 
 ```json
@@ -207,6 +228,14 @@ duration fields are converted to milliseconds and reported alongside wall-clock
 translation time. The server logs a structured source/translation report, and
 the content script exposes equivalent tables in the Pixiv page's developer
 console, including the recognition provider chosen for each block.
+
+The job store is bounded so a whole-work run cannot grow it without limit: each
+record holds its rendered PNG, so every submission first drops finished jobs
+last polled more than 900 seconds ago and then, past 64 retained finished jobs,
+the least recently polled. Queued and processing jobs are never dropped, and
+both limits are far beyond the seconds a client needs between reading a terminal
+snapshot and fetching its PNG. `GET /health` reports the retained counts and
+bytes.
 
 Job execution is bounded by a 600-second watchdog that starts when the job
 acquires the processing permit, not when it is submitted; on expiry the job is

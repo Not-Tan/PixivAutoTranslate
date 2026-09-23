@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 
 require("../prefetch.js");
 
-const { createPrefetcher, nextPageUrls, workIdFromRoute } =
+const { createPrefetcher, nextPageUrls, pageUrlFor, workIdFromRoute } =
   globalThis.PixivAutoTranslatePrefetch;
 
 const WORK = "137104895";
@@ -46,6 +46,14 @@ function urlHelpers() {
     ),
     []
   );
+
+  // The batch driver rewrites to arbitrary pages, forwards and backwards.
+  assert.equal(pageUrlFor(page(9), WORK, 0), page(0));
+  assert.equal(pageUrlFor(page(9), WORK, 23), page(23));
+  assert.equal(pageUrlFor(page(9), WORK, 9), page(9));
+  assert.equal(pageUrlFor(page(9), WORK, -1), null);
+  assert.equal(pageUrlFor(page(9), WORK, 1.5), null);
+  assert.equal(pageUrlFor(page(9), "999", 2), null);
 }
 
 async function requestsEachUpcomingPageOnce() {

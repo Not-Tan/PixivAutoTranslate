@@ -78,4 +78,29 @@ assert.equal(
   "offscreen artwork should not be submitted"
 );
 
-console.log("image-visibility: 5 cases passed");
+// Hit testing cannot pierce a closed shadow root, so a shadow host that accepts
+// pointer events is reported as the host itself rather than a node inside it.
+const batchChip = { ...element("DIV"), dataset: { pixivAutoTranslate: "batch" } };
+const overlayHost = { ...element("DIV"), dataset: { pixivAutoTranslate: "overlay" } };
+const insideOverlay = {
+  ...element("SPAN"),
+  getRootNode: () => ({ host: overlayHost }),
+};
+
+assert.equal(
+  globalThis.PixivAutoTranslateVisibility.isImageExposed(pageImage, rect, {
+    elementsFromPoint: () => [batchChip, pageImage, pageContainer],
+  }),
+  true,
+  "the batch progress chip must not count as an occluder"
+);
+
+assert.equal(
+  globalThis.PixivAutoTranslateVisibility.isImageExposed(pageImage, rect, {
+    elementsFromPoint: () => [insideOverlay, pageImage, pageContainer],
+  }),
+  true,
+  "a node inside one of our shadow roots must not count as an occluder"
+);
+
+console.log("image-visibility: 7 cases passed");

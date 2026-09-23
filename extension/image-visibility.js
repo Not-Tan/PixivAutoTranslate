@@ -3,9 +3,14 @@
     return `${locationLike.pathname}${locationLike.search}${locationLike.hash}`;
   }
 
+  // Our own shadow hosts never occlude the artwork. Hit testing cannot pierce a
+  // closed shadow root, so a host that accepts pointer events — the batch chip
+  // and its Stop button — is reported as the host element itself, not as a node
+  // inside it.
   function isOverlayNode(node) {
+    if (node?.dataset?.pixivAutoTranslate !== undefined) return true;
     const root = node?.getRootNode?.();
-    return root?.host?.dataset?.pixivAutoTranslate === "overlay";
+    return root?.host?.dataset?.pixivAutoTranslate !== undefined;
   }
 
   function belongsToImageLayer(node, image) {

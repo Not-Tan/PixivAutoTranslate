@@ -25,6 +25,27 @@ const prefetcher = globalThis.PixivAutoTranslatePrefetch.createPrefetcher({
       pollIntervalMs,
     }),
 });
+let batchChip = null;
+// Whole-work runs submit at prefetch priority, so the page on screen still
+// preempts them in the backend's queue and reading stays responsive.
+const batch = globalThis.PixivAutoTranslateBatch.createBatchTranslator({
+  submit: (imageUrl) =>
+    chrome.runtime.sendMessage({
+      type: "PIXIV_AT_SUBMIT_IMAGE",
+      imageUrl,
+      priority: "prefetch",
+    }),
+  watch: (job, pollIntervalMs, callbacks) =>
+    globalThis.PixivAutoTranslateJobs.createJobWatcher({
+      backendUrl: settings.backendUrl.replace(/\/$/, ""),
+      job,
+      pollIntervalMs,
+      ...callbacks,
+    }),
+  fetchPageCount: (workId) =>
+    globalThis.PixivAutoTranslatePages.resolvePageCount(workId),
+  onChange: (state) => renderBatchState(state),
+});
 
 class ImageOverlay {
   constructor(image) {
@@ -244,6 +265,115 @@ class ImageOverlay {
   }
 }
 
+// Reports a whole-work run. Unlike ImageOverlay this is anchored to the
+// viewport, not to an image, so it needs no per-frame repositioning, and it
+// stays visible while `showTranslations` is off: that setting hides translated
+// output, not the control that stops the run producing it.
+class BatchProgressChip {
+  constructor({ onStop, onDismiss }) {
+    this.onStop = onStop;
+    this.onDismiss = onDismiss;
+    this.dismissTimer = null;
+    this.host = document.createElement("div");
+    this.host.dataset.pixivAutoTranslate = "batch";
+    this.shadow = this.host.attachShadow({ mode: "closed" });
+    this.shadow.innerHTML = `
+      <style>
+        :host {
+          all: initial; position: fixed; right: 16px; bottom: 16px;
+          z-index: 2147483647; pointer-events: auto;
+        }
+        .chip {
+          display: flex; align-items: center; gap: 10px;
+          padding: 9px 11px; border-radius: 10px;
+          background: rgba(17, 24, 39, .93); color: white;
+          font: 600 12px/1.3 system-ui, sans-serif;
+          box-shadow: 0 4px 16px rgba(0, 0, 0, .3);
+        }
+        .bar {
+          position: relative; width: 92px; height: 6px; flex: none;
+          border-radius: 3px; background: rgba(255, 255, 255, .22); overflow: hidden;
+        }
+        .bar i {
+          position: absolute; top: 0; bottom: 0; left: 0; width: 0%;
+          background: #0096fa; transition: width .2s ease;
+        }
+        .bar.indeterminate i { width: 40%; animation: sweep 1.2s linear infinite; }
+        @keyframes sweep {
+          from { transform: translateX(-110%); }
+          to { transform: translateX(260%); }
+        }
+        .count { white-space: nowrap; font-variant-numeric: tabular-nums; }
+        .count.failed { color: #fca5a5; }
+        .stop {
+          border: 0; border-radius: 6px; padding: 5px 9px;
+          background: rgba(255, 255, 255, .16); color: white;
+          font: 600 11px/1 system-ui, sans-serif; cursor: pointer;
+        }
+        .stop:hover { background: rgba(255, 255, 255, .3); }
+        .hidden { display: none; }
+      </style>
+      <div class="chip">
+        <div class="bar"><i></i></div>
+        <span class="count"></span>
+        <button class="stop" type="button">Stop</button>
+      </div>`;
+    this.bar = this.shadow.querySelector(".bar");
+    this.fill = this.shadow.querySelector(".bar i");
+    this.count = this.shadow.querySelector(".count");
+    this.button = this.shadow.querySelector(".stop");
+    this.button.addEventListener("click", () => {
+      if (this.active) this.onStop();
+      else this.onDismiss();
+    });
+    document.documentElement.append(this.host);
+  }
+
+  update(state) {
+    this.active = state.active;
+    const scanning = state.active && state.indeterminate;
+    this.bar.classList.toggle("indeterminate", scanning);
+    this.fill.style.width = scanning
+      ? ""
+      : `${state.total ? Math.round((state.settled / state.total) * 100) : 100}%`;
+    this.count.textContent = this.label(state);
+    this.count.classList.toggle("failed", !state.active && state.failed > 0);
+    this.button.textContent = state.active ? "Stop" : "Close";
+    this.scheduleDismiss(state);
+  }
+
+  label(state) {
+    if (state.active) {
+      return state.total
+        ? `${state.settled} / ${state.total}`
+        : `${state.settled} of this work`;
+    }
+    if (state.outcome === "error") {
+      return state.error || "Translation stopped.";
+    }
+    const ready = `${state.done} page${state.done === 1 ? "" : "s"} ready`;
+    const failed = state.failed > 0 ? ` · ${state.failed} failed` : "";
+    // A page already processing when Stop was pressed still finishes into the
+    // cache, so never claim the whole run was cancelled.
+    return state.outcome === "stopped"
+      ? `Stopped · ${ready}${failed}`
+      : `${ready}${failed}`;
+  }
+
+  scheduleDismiss(state) {
+    if (this.dismissTimer !== null) clearTimeout(this.dismissTimer);
+    this.dismissTimer = null;
+    if (state.active || state.failed > 0 || state.outcome === "error") return;
+    this.dismissTimer = setTimeout(() => this.onDismiss(), 5_000);
+  }
+
+  destroy() {
+    if (this.dismissTimer !== null) clearTimeout(this.dismissTimer);
+    this.dismissTimer = null;
+    this.host.remove();
+  }
+}
+
 async function translateImage(image, force = false) {
   const imageUrl = image.currentSrc || image.src;
   if (
@@ -389,7 +519,67 @@ function scanVisible(force = false) {
   for (const image of exposedArtwork()) void translateImage(image, force);
 }
 
+function renderBatchState(state) {
+  if (!state.workId) {
+    batchChip?.destroy();
+    batchChip = null;
+    return;
+  }
+  if (!batchChip) {
+    batchChip = new BatchProgressChip({
+      onStop: () => batch.stop(),
+      onDismiss: () => {
+        batchChip?.destroy();
+        batchChip = null;
+      },
+    });
+  }
+  batchChip.update(state);
+}
+
+// The page the reader is nearest seeds the run, so the traversal starts where
+// the eye is and the derived URLs keep the size variant Pixiv is displaying.
+function batchSeed() {
+  const workId = globalThis.PixivAutoTranslatePrefetch.workIdFromRoute();
+  if (!workId) return null;
+  const pages = exposedArtwork()
+    .map((image) => {
+      const url = image.currentSrc || image.src;
+      return {
+        url,
+        page: globalThis.PixivAutoTranslatePrefetch.pageOf(url, workId),
+      };
+    })
+    .filter(({ page }) => page !== null);
+  if (!pages.length) return null;
+  const nearest = pages.reduce((best, item) =>
+    item.page < best.page ? item : best
+  );
+  return { workId, templateUrl: nearest.url };
+}
+
+async function startBatch() {
+  if (batch.isActive()) return { ok: false, reason: "already-running" };
+  const seed = batchSeed();
+  if (!seed) return { ok: false, reason: "no-image" };
+  return batch.start(seed);
+}
+
+async function batchStatus() {
+  const seed = batchSeed();
+  return {
+    ok: true,
+    state: batch.state(),
+    work: seed ? await batch.inspect(seed) : { ok: false, reason: "no-image" },
+  };
+}
+
 function prefetchUpcomingPages() {
+  // A run covers every page of the work, so the lookahead has nothing to add.
+  if (batch.isActive()) {
+    prefetcher.cancelAll();
+    return;
+  }
   const pagesAhead = settings.autoTranslate ? Number(settings.prefetchPages) || 0 : 0;
   if (pagesAhead <= 0) {
     prefetcher.cancelAll();
@@ -422,7 +612,9 @@ function reconcileRoute() {
   processedImages = new WeakMap();
   for (const overlay of [...controllers.values()]) overlay.destroy();
   // Page flips within a work keep its prefetched pages; leaving it drops them.
-  prefetcher.followWork(globalThis.PixivAutoTranslatePrefetch.workIdFromRoute());
+  const workId = globalThis.PixivAutoTranslatePrefetch.workIdFromRoute();
+  prefetcher.followWork(workId);
+  batch.followWork(workId);
   scheduleScan();
 }
 
@@ -442,6 +634,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     // Also cancels prefetched pages when auto-translate or prefetching is off.
     scheduleScan();
     sendResponse({ ok: true });
+  } else if (message?.type === "PIXIV_AT_BATCH_START") {
+    // Resolving the page count is asynchronous, so the port must stay open.
+    void startBatch().then(sendResponse);
+    return true;
+  } else if (message?.type === "PIXIV_AT_BATCH_STOP") {
+    batch.stop();
+    sendResponse({ ok: true });
+  } else if (message?.type === "PIXIV_AT_BATCH_STATUS") {
+    void batchStatus().then(sendResponse);
+    return true;
   }
 });
 

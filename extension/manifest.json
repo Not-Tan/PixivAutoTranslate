@@ -31,6 +31,8 @@
         "job-watcher.js",
         "image-visibility.js",
         "prefetch.js",
+        "page-count.js",
+        "batch.js",
         "content-script.js"
       ],
       "run_at": "document_idle"
