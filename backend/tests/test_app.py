@@ -1,5 +1,6 @@
 import asyncio
 import json
+from io import BytesIO
 import tempfile
 import threading
 import time
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import pixiv_translate.app as app_module
 from pixiv_translate.cache import ResultCache
@@ -17,6 +19,9 @@ from pixiv_translate.jobs import JobStore
 from pixiv_translate.models import JobStage, PerformanceDiagnostics, TranslationResult
 from pixiv_translate.protocol import CACHE_PIPELINE_REVISION
 from pixiv_translate.runner import RunOutcome, TranslationRunner
+from pixiv_translate.gemini import GeminiTranslator
+from pixiv_translate.pipeline import TranslationPipeline
+from pixiv_translate.rendering import RasterRenderer
 
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\ndeterministic-render"
@@ -165,6 +170,36 @@ class AppApiTest(unittest.TestCase):
         self.assertGreater(payload["glossary_terms"], 0)
         self.assertIn("glossary_digest", payload)
         self.assertNotIn("translation_modes", payload)
+
+    def test_gemini_health_does_not_expose_api_key(self) -> None:
+        configured = replace(app_module.settings, translator_provider="gemini", gemini_api_key="private-test-key")
+        with patch.object(app_module, "settings", configured):
+            response = self.client.get("/health")
+        self.assertEqual(response.json()["translation_model"], configured.gemini_model)
+        self.assertEqual(response.json()["translation_location"], "cloud-text-only")
+        self.assertTrue(response.json()["gemini_api_key_configured"])
+        self.assertNotIn("private-test-key", response.text)
+
+    def test_gemini_job_and_png_cache_with_mocked_google_response(self) -> None:
+        translator = GeminiTranslator("private-test-key", min_request_interval_seconds=0)
+        self._install_runtime(TranslationPipeline(translator=translator, renderer=RasterRenderer()))
+        stream = BytesIO()
+        Image.new("RGB", (320, 480), "white").save(stream, format="PNG")
+        response = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"text": json.dumps({"translations": [{"id": 0, "text": "Demonstration text"}]})}
+        ]}}]}
+        with patch.object(translator, "_request", return_value=response) as request:
+            accepted, snapshot = self._submit_and_poll(stream.getvalue())
+            self.assertEqual(snapshot["stage"], "completed")
+            self.assertEqual(snapshot["result"]["translation_model"], "gemini-3.8-flash")
+            self.assertEqual(snapshot["result"]["regions"][0]["translated_text"], "Demonstration text")
+            png = self.client.get(accepted["rendered_url"])
+            self.assertEqual(png.status_code, 200)
+            self.assertTrue(png.content.startswith(b"\x89PNG"))
+            _, cached = self._submit_and_poll(stream.getvalue())
+            self.assertEqual(cached["stage"], "completed")
+            self.assertTrue(cached["result"]["diagnostics"]["cache_hit"])
+            self.assertEqual(request.await_count, 1)
 
     def test_submit_poll_and_fetch_png_then_repeat_as_cache_hit(self) -> None:
         accepted, snapshot = self._submit_and_poll()
