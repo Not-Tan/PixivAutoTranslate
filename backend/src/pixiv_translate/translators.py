@@ -62,7 +62,53 @@ class MockTranslator:
         )
 
 
-class OllamaTranslator:
+class TranslationValidator:
+    """Shared English/glossary/length checks; not a semantic accuracy guarantee."""
+
+    glossary: TranslationGlossary
+    _JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
+    _ELONGATION = re.compile(r"[\u30fc\u3063\u30c3]")
+    _REPEATED_UNIT = re.compile(r"(.{1,3}?)\1+")
+    _ENGLISH_TOKEN = re.compile(r"[A-Za-z0-9]")
+    _TOFU = re.compile(r"[\u25a1\ufffd]")
+
+    def _deficient_ids(
+        self, translated: dict[int, str], source_text: list[str], expected_ids: list[int],
+    ) -> list[int]:
+        deficient: list[int] = []
+        for identifier in expected_ids:
+            text = translated.get(identifier, "").strip()
+            japanese_count = self._meaningful_japanese_count(source_text[identifier])
+            minimum_words = max(1, japanese_count // 5)
+            word_count = len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", text))
+            if (
+                not text
+                or self._JAPANESE.search(text)
+                or self._TOFU.search(text)
+                or not self._ENGLISH_TOKEN.search(text)
+                or self._contains_non_latin_letters(text)
+                or word_count < minimum_words
+                or self.glossary.missing_targets(source_text[identifier], text)
+            ):
+                deficient.append(identifier)
+        return deficient
+
+    @classmethod
+    def _meaningful_japanese_count(cls, text: str) -> int:
+        # Repeated sound units and elongation do not require extra English words.
+        japanese = cls._ELONGATION.sub("", "".join(cls._JAPANESE.findall(text)))
+        return len(cls._REPEATED_UNIT.sub(r"\1", japanese))
+
+    @staticmethod
+    def _contains_non_latin_letters(text: str) -> bool:
+        return any(
+            character.isalpha()
+            and not unicodedata.name(character, "").startswith("LATIN ")
+            for character in text
+        )
+
+
+class OllamaTranslator(TranslationValidator):
     """Translate Japanese manga through one glossary-aware TranslateGemma model."""
 
     CONTEXT = 2048
@@ -71,13 +117,6 @@ class OllamaTranslator:
         r"(.*?)(?=^[ \t]*[\[【]\d+[\]】][ \t]*:?[ \t]*|\Z)"
     )
     _ANY_MARKER = re.compile(r"(?m)^[ \t]*[\[【]\d+[\]】]")
-    _JAPANESE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
-    # Elongation marks and repeated sound units (ドドドド, ドキドキ) stretch a
-    # sound effect without adding words the translation must contain.
-    _ELONGATION = re.compile(r"[\u30fc\u3063\u30c3]")
-    _REPEATED_UNIT = re.compile(r"(.{1,3}?)\1+")
-    _ENGLISH_TOKEN = re.compile(r"[A-Za-z0-9]")
-    _TOFU = re.compile(r"[\u25a1\ufffd]")
     # The chat template renders each user prompt right after this header.
     _GEMMA_USER_HEADER = "<start_of_turn>user\n"
     _GEMMA_USER_TURN = re.compile(r"<start_of_turn>user\n\{\{ ?\.Content ?\}\}")
@@ -444,43 +483,6 @@ class OllamaTranslator:
             count=1,
         ).strip()
         return content or None
-
-    def _deficient_ids(
-        self,
-        translated: dict[int, str],
-        source_text: list[str],
-        expected_ids: list[int],
-    ) -> list[int]:
-        deficient: list[int] = []
-        for identifier in expected_ids:
-            text = translated.get(identifier, "").strip()
-            japanese_count = self._meaningful_japanese_count(source_text[identifier])
-            minimum_words = max(1, japanese_count // 5)
-            word_count = len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", text))
-            if (
-                not text
-                or self._JAPANESE.search(text)
-                or self._TOFU.search(text)
-                or not self._ENGLISH_TOKEN.search(text)
-                or self._contains_non_latin_letters(text)
-                or word_count < minimum_words
-                or self.glossary.missing_targets(source_text[identifier], text)
-            ):
-                deficient.append(identifier)
-        return deficient
-
-    @classmethod
-    def _meaningful_japanese_count(cls, text: str) -> int:
-        japanese = cls._ELONGATION.sub("", "".join(cls._JAPANESE.findall(text)))
-        return len(cls._REPEATED_UNIT.sub(r"\1", japanese))
-
-    @staticmethod
-    def _contains_non_latin_letters(text: str) -> bool:
-        return any(
-            character.isalpha()
-            and not unicodedata.name(character, "").startswith("LATIN ")
-            for character in text
-        )
 
     def _refresh_model_info(self) -> None:
         payload = self._get_json("/api/tags")
