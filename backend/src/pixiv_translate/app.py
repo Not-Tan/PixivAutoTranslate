@@ -59,6 +59,7 @@ cache_namespace = json.dumps(
         "translator_provider": settings.translator_provider,
         "target_language": settings.target_language,
         "ollama_model": settings.ollama_model,
+        **({"gemini_model": settings.gemini_model} if settings.translator_provider == "gemini" else {}),
     },
     sort_keys=True,
 )
@@ -82,7 +83,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Pixiv AutoTranslate Backend",
     version=BACKEND_VERSION,
-    description="Local OCR, translation, cleanup, and typesetting pipeline.",
+    description="Local OCR/cleanup/typesetting with local or opt-in Gemini text translation.",
     lifespan=lifespan,
 )
 app.add_middleware(
@@ -103,7 +104,9 @@ async def health() -> dict[str, object]:
         "ocr_provider": settings.ocr_provider,
         "ocr_recognition_model": settings.ocr_recognition_model,
         "translator_provider": settings.translator_provider,
-        "translation_model": settings.ollama_model,
+        "translation_model": settings.translation_model,
+        "translation_location": "cloud-text-only" if settings.translator_provider == "gemini" else "local",
+        "gemini_api_key_configured": bool(settings.gemini_api_key) if settings.translator_provider == "gemini" else None,
         "glossary_path": settings.glossary_path,
         "glossary_terms": len(getattr(glossary, "entries", ())),
         "glossary_digest": getattr(glossary, "digest", None),
@@ -128,7 +131,7 @@ async def create_job(
             status_code=409,
             detail=(
                 "Fast mode was removed in Pixiv AutoTranslate 0.4.1. Restart the "
-                "backend, reload extension 0.5.1, and fully refresh every Pixiv tab."
+                "backend, reload extension 0.6.0, and fully refresh every Pixiv tab."
             ),
         )
     content_type = request.headers.get("content-type", "")
