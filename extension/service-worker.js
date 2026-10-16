@@ -6,7 +6,7 @@ const DEFAULT_SETTINGS = Object.freeze({
 });
 const PROTOCOL_VERSION = 3;
 const PROTOCOL_MISMATCH_MESSAGE =
-  "Extension/backend protocol mismatch. Restart the backend, reload extension 0.5.1, and fully refresh this Pixiv tab.";
+  "Extension/backend protocol mismatch. Restart the backend, reload extension 0.6.0, and fully refresh this Pixiv tab.";
 
 // Cache metadata, not image bytes. Sharing the in-flight request also keeps a
 // visible page and its prefetch neighbours from fetching the same page list.
