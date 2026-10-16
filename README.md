@@ -1,11 +1,122 @@
 # Pixiv AutoTranslate
 
-An end-to-end local implementation of the in-browser manga translation system described in
+An in-browser manga translation system with local OCR, cleanup, and typesetting, described in
 `Pixiv Image Translation Program.pdf`.
 
 The repository uses replaceable AI stages. It starts in a zero-download mock mode,
 and includes opt-in PaddleOCR detection/recognition plus contextual translation
-through a local Ollama server.
+through a local Ollama server or opt-in, text-only Gemini API translation.
+
+## Try Gemini API translation (0.6.0)
+
+Gemini is optional. The existing Ollama configuration keeps working until you
+explicitly change the provider in `backend/.env`. Your current `.env` is not
+overwritten by this update. Protocol 3 is unchanged.
+
+### Get a free-tier API key
+
+1. Open [Google AI Studio API keys](https://aistudio.google.com/apikey), sign in,
+   and accept Google's terms if prompted. New users may already have a default
+   project/key; otherwise choose **Create API key** and select/create a project.
+2. Use a project whose tier is **Free**. Do **not** enable billing, link a billing
+   account, or add prepaid credits for this trial. An existing paid project/key
+   incurs its normal API charges: this app cannot enforce free billing or detect
+   your billing tier. Google AI Plus is not required.
+3. Copy the key privately into `backend/.env` as below. Never paste it into a chat,
+   the extension, source code, or `.env.example`. `.env` is ignored by Git. Keys
+   created in AI Studio are restricted to the Generative Language API by default.
+   If using an older key, confirm its restrictions permit that API.
+
+See Google's [key setup guide](https://ai.google.dev/gemini-api/docs/api-key),
+[billing guide](https://ai.google.dev/gemini-api/docs/billing), and
+[current pricing/data-use table](https://ai.google.dev/gemini-api/docs/pricing).
+The default is `gemini-3.8-flash`, listed with free-tier text input/output when
+checked on 2026-10-16. Availability and quotas depend on your project and region.
+
+### Configure the installed app
+
+From the project root in PowerShell, update the backend's lightweight HTTP dependency:
+
+```powershell
+& .\.venv\Scripts\python.exe -m pip install -e .\backend
+```
+
+Edit **only these settings** in your existing `backend/.env` (replace an existing
+provider line rather than creating duplicate lines; keep OCR/cleanup settings):
+
+```dotenv
+PIXIV_AT_TRANSLATOR_PROVIDER=gemini
+GEMINI_API_KEY=paste_your_key_here
+PIXIV_AT_GEMINI_MODEL=gemini-3.8-flash
+```
+
+Optional limits, with these defaults:
+
+```dotenv
+PIXIV_AT_GEMINI_TIMEOUT_SECONDS=90
+PIXIV_AT_GEMINI_MIN_REQUEST_INTERVAL_SECONDS=12
+```
+
+The key setting is `GEMINI_API_KEY`; this app does not read `GOOGLE_API_KEY`.
+Restart the backend to apply changes. With automatic startup, open Windows
+**Task Scheduler**, find **Pixiv AutoTranslate Backend**, choose **End**, then
+**Run**. If you start it manually, stop the existing terminal process with
+Ctrl+C and rerun your usual command with `--env-file .env` from `backend/`.
+Do not start a second copy on port 8000.
+
+Reload the extension at `chrome://extensions` (version **0.6.0**) and fully
+refresh Pixiv tabs. Visit `http://127.0.0.1:8000/health` and confirm:
+
+```json
+{
+  "translator_provider": "gemini",
+  "translation_model": "gemini-3.8-flash",
+  "translation_location": "cloud-text-only",
+  "gemini_api_key_configured": true
+}
+```
+
+`configured` means a key is present, **not** that Google has validated it. No
+cloud warmup calls are made. First turn **Auto-translate** off and **Translate
+ahead** off, open one image, then click **Translate visible artwork**. This makes
+the first real translation the key/quota test. Leave **Translate all pages** for
+later once you have checked your [active quota](https://aistudio.google.com/usage).
+
+### Privacy, quality, and limits
+
+- Only recognized Japanese (or Japanese you correct), region IDs, relevant
+  glossary entries, and translation instructions go to Google. Images, Pixiv URLs,
+  browser cookies, and page/account metadata are not sent. OCR, Manga OCR,
+  background reconstruction, and typesetting stay local. Google receives the API
+  key as an authentication header, never as prompt text or a URL parameter.
+- Free-tier submissions may be used to improve Google's products. Do not send
+  sensitive material. Cloud safety restrictions can block some content; the app
+  shows a clear error without trying to bypass them.
+- Each uncached page normally makes one structured request. A maximum of one
+  additional request repairs only deficient regions. Exact integer IDs, readable
+  English, the glossary, and conservative length checks are validated locally.
+  These are safeguards, not proof that every translation is correct.
+- Requests start at least 12 seconds apart by default (including repairs), and
+  only one image is processed at a time. This is local pacing, **not** Google's
+  quota guarantee. A 429 error stops the request and starts a shared cooldown;
+  there are no automatic HTTP retries or paid/model/provider fallbacks. Daily
+  quota exhaustion needs a reset, not repeated clicks. Increase the interval if
+  your project's requests-per-minute limit is lower. HTTP timeouts are bounded.
+- Completed results are cached separately by provider, model, prompt revision,
+  and glossary. Existing OCR extraction can be reused. No cache deletion is
+  needed. A changed API key does not force retranslation. A remote model name can
+  change server-side; there is no local weight digest. Failed regions of a partial
+  page retain Japanese and can be retried with **Inspect text**.
+- Token counts and translation duration appear in diagnostics when returned by
+  Google. Local model-load/eval times and inference token speed are left empty
+  because Google does not report those timings.
+- To return to local translation, set `PIXIV_AT_TRANSLATOR_PROVIDER=ollama` and
+  restart the backend. Keep your existing `PIXIV_AT_OLLAMA_MODEL` setting. The
+  automatic launcher does not start/wait for Ollama while Gemini is selected.
+
+The integration tests use simulated Google responses; they do not spend quota
+or validate your account/key. Real latency and translation quality must be checked
+after you configure the key.
 
 ## Original-resolution OCR and recovery (0.5.1)
 
@@ -32,7 +143,7 @@ through a local Ollama server.
   bypass old results; no manual cache deletion is necessary. Old corrections
   are not migrated to the new OCR layout.
 
-Restart the backend, reload extension **0.5.1**, and fully refresh Pixiv tabs.
+Restart the backend, reload extension **0.6.0**, and fully refresh Pixiv tabs.
 Protocol 3 is unchanged. No models need downloading.
 
 ## Region review and reusable stages (0.5.0)
@@ -66,7 +177,7 @@ refreshes within the same OCR/translation configuration; they are cached data,
 not a permanent export, and clearing/evicting the relevant caches removes them.
 Diagnostics expose `ocr_cache_hit` and `translation_cache_hit` separately.
 
-After updating: restart the backend, reload the unpacked extension (0.5.1), and
+After updating: restart the backend, reload the unpacked extension (0.6.0), and
 refresh open Pixiv tabs. Protocol 3 remains compatible with existing clients.
 
 ## What is included
@@ -107,8 +218,9 @@ or stored password is required. Failed processes retry after one minute (up to
 backend first so port 8000 is available.
 
 The launcher uses the root `.venv`, loads `backend/.env`, and keeps the server
-on `127.0.0.1:8000`. It waits for Ollama at login and starts a local Ollama server
-if needed. Model warmup can take several minutes and consumes memory while the
+on `127.0.0.1:8000`. With the Ollama provider it waits for Ollama at login and
+starts a local Ollama server if needed; Gemini skips that step. Local model
+warmup can take several minutes and consumes memory while the
 backend is running. This setup starts at sign-in, not before anyone logs in.
 
 ```powershell
@@ -186,7 +298,7 @@ PIXIV_AT_JOB_TIMEOUT_SECONDS=600
 PIXIV_AT_LOG_DIR=.cache/logs
 ```
 
-Install Ollama and pull TranslateGemma, the sole translation model:
+For local translation, install Ollama and pull TranslateGemma:
 
 ```powershell
 ollama pull translategemma:12b-it-q4_K_M
@@ -381,7 +493,7 @@ any performance setting.
 
 ## Deterministic job completion
 
-Backend and extension `0.5.1` use job protocol `3`. The extension polls
+Backend and extension `0.6.0` use job protocol `3`. The extension polls
 the authoritative job snapshot immediately and every 750 milliseconds; each
 request is aborted after three seconds. Five consecutive request failures become
 an explicit backend-unreachable error. A cache hit may therefore be `completed`
