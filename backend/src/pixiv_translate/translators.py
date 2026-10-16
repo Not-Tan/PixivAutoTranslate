@@ -129,7 +129,8 @@ class OllamaTranslator(TranslationValidator):
         target_language: str = "English",
         base_url: str = "http://127.0.0.1:11434",
         timeout_seconds: float = 120,
-        keep_alive: str = "30m",
+        keep_alive: str = "1m",
+        prewarm_enabled: bool = False,
         glossary: TranslationGlossary | None = None,
     ) -> None:
         parsed = urlparse(base_url)
@@ -150,13 +151,19 @@ class OllamaTranslator(TranslationValidator):
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
         self.keep_alive = keep_alive.strip()
+        self.prewarm_enabled = prewarm_enabled
         self.glossary = glossary or TranslationGlossary()
         self._digest: str | None = None
         # Known once the model's chat template is confirmed to be Gemma's.
         self._instruction_header: str | None = None
 
+    @property
+    def prewarm_status(self) -> str:
+        return "ready" if self.prewarm_enabled else "on-demand (startup warmup disabled)"
+
     async def prewarm(self) -> None:
-        await asyncio.to_thread(self._prewarm_request)
+        if self.prewarm_enabled:
+            await asyncio.to_thread(self._prewarm_request)
 
     async def cache_identity(self) -> str:
         if self._digest is None:

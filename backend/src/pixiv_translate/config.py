@@ -60,6 +60,7 @@ class Settings:
     gemini_model: str = "gemini-3.8-flash"
     gemini_timeout_seconds: float = 90
     gemini_min_request_interval_seconds: float = 12
+    ollama_prewarm_enabled: bool = False
 
     @property
     def translation_model(self) -> str:
@@ -127,7 +128,8 @@ class Settings:
             ollama_timeout_seconds=float(
                 os.getenv("PIXIV_AT_OLLAMA_TIMEOUT_SECONDS", "300")
             ),
-            ollama_keep_alive=os.getenv("PIXIV_AT_OLLAMA_KEEP_ALIVE", "30m").strip(),
+            ollama_keep_alive=os.getenv("PIXIV_AT_OLLAMA_KEEP_ALIVE", "1m").strip(),
+            ollama_prewarm_enabled=_boolean("PIXIV_AT_OLLAMA_PREWARM_ENABLED", False),
             result_cache_dir=os.getenv(
                 "PIXIV_AT_RESULT_CACHE_DIR", ".cache/results"
             ).strip()

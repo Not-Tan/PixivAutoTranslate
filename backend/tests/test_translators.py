@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from pixiv_translate.glossary import GlossaryEntry, TranslationGlossary
+from pixiv_translate.pipeline import TranslationPipeline
 from pixiv_translate.translators import OllamaTranslator
 
 
@@ -27,6 +28,7 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
         payload = instance._quality_payload([(0, "\u68ee\u306f\u5371\u967a\u3060"), (1, EMILIA)])
 
         self.assertEqual(payload["model"], MODEL)
+        self.assertEqual(payload["keep_alive"], "1m")
         self.assertEqual(len(payload["messages"]), 1)
         self.assertEqual(payload["messages"][0]["role"], "user")
         prompt = payload["messages"][0]["content"]
@@ -264,8 +266,33 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, f"ollama pull {MODEL}"):
                 await instance.translate([FOREST])
 
-    async def test_prewarm_uses_translate_gemma_context(self) -> None:
-        instance = translator()
+    async def test_default_startup_keeps_ocr_warm_without_contacting_ollama(self) -> None:
+        instance = OllamaTranslator(model=MODEL)
+        pipeline = TranslationPipeline(translator=instance)
+        with patch.object(instance, "_open_json") as request, patch.object(
+            pipeline.extractor, "prewarm"
+        ) as ocr_prewarm:
+            status = await pipeline.prewarm()
+        ocr_prewarm.assert_awaited_once()
+        request.assert_not_called()
+        self.assertEqual(status["ocr"], "ready")
+        self.assertEqual(status["translator"], "on-demand (startup warmup disabled)")
+        self.assertIsNone(instance._digest)
+
+    async def test_cache_identity_and_empty_page_only_read_metadata(self) -> None:
+        instance = OllamaTranslator(model=MODEL)
+        with patch.object(
+            instance, "_get_json", return_value={"models": [{"name": MODEL, "digest": "sha256:test"}]}
+        ) as get, patch.object(instance, "_post_json", return_value={"template": "{{ .Prompt }}"}) as post:
+            identity = await instance.cache_identity()
+            empty = await instance.translate([])
+        get.assert_called_once_with("/api/tags")
+        post.assert_called_once_with("/api/show", {"model": MODEL})
+        self.assertEqual(identity, f"{MODEL}@sha256:test|glossary:{instance.glossary.digest}")
+        self.assertEqual(empty.texts, [])
+
+    async def test_opt_in_prewarm_uses_translate_gemma_context(self) -> None:
+        instance = OllamaTranslator(model=MODEL, prewarm_enabled=True)
         captured = []
 
         def fake_post(_path, payload):
@@ -279,8 +306,9 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
             await instance.prewarm()
 
         self.assertEqual(captured[0]["options"]["num_ctx"], instance.CONTEXT)
-        self.assertEqual(captured[0]["keep_alive"], "30m")
+        self.assertEqual(captured[0]["keep_alive"], "1m")
         self.assertEqual(captured[0]["model"], MODEL)
+        self.assertEqual(instance.prewarm_status, "ready")
 
     def test_every_prompt_begins_with_the_reusable_instructions(self) -> None:
         subaru = "スバル"
@@ -323,9 +351,25 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(prime["options"]["num_predict"], 1)
         self.assertEqual(prime["options"]["num_ctx"], instance.CONTEXT)
-        self.assertEqual(prime["keep_alive"], "30m")
+        self.assertEqual(prime["keep_alive"], "1m")
+        self.assertEqual(calls[1][1]["keep_alive"], "1m")
         self.assertEqual(output.texts, ["The forest."])
         self.assertIsNotNone(output.timings.prime_ms)
+
+    async def test_batch_and_isolated_repairs_keep_the_one_minute_idle_policy(self) -> None:
+        instance = translator()
+        with patch.object(instance, "_post_json", side_effect=[
+            response("[0] The forest."),
+            response("[9] Wrong marker."),
+            response("[1] Emilia."),
+        ]) as post:
+            output = await instance.translate([FOREST, EMILIA])
+        self.assertEqual(output.texts, ["The forest.", "Emilia."])
+        self.assertEqual(post.call_count, 3)
+        for call in post.call_args_list:
+            self.assertEqual(call.args[0], "/api/chat")
+            self.assertEqual(call.args[1]["keep_alive"], "1m")
+            self.assertEqual(call.args[1]["model"], MODEL)
 
     async def test_failed_priming_never_fails_the_page(self) -> None:
         instance = translator()

@@ -105,6 +105,8 @@ async def health() -> dict[str, object]:
         "ocr_recognition_model": settings.ocr_recognition_model,
         "translator_provider": settings.translator_provider,
         "translation_model": settings.translation_model,
+        "ollama_keep_alive": settings.ollama_keep_alive if settings.translator_provider == "ollama" else None,
+        "ollama_prewarm_enabled": settings.ollama_prewarm_enabled if settings.translator_provider == "ollama" else None,
         "translation_location": "cloud-text-only" if settings.translator_provider == "gemini" else "local",
         "gemini_api_key_configured": bool(settings.gemini_api_key) if settings.translator_provider == "gemini" else None,
         "glossary_path": settings.glossary_path,

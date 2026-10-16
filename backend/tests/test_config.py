@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from pixiv_translate.config import Settings
+from pixiv_translate.factory import build_pipeline
 
 
 class SettingsTest(unittest.TestCase):
@@ -23,7 +24,8 @@ class SettingsTest(unittest.TestCase):
         self.assertFalse(settings.raster_rendering_enabled)
         self.assertIsNone(settings.typesetting_font_path)
         self.assertEqual(settings.inpaint_radius, 3)
-        self.assertEqual(settings.ollama_keep_alive, "30m")
+        self.assertEqual(settings.ollama_keep_alive, "1m")
+        self.assertFalse(settings.ollama_prewarm_enabled)
         self.assertEqual(settings.ollama_model, "translategemma:12b-it-q4_K_M")
         self.assertEqual(settings.result_cache_dir, ".cache/results")
         self.assertEqual(settings.result_cache_max_mb, 1024)
@@ -49,6 +51,24 @@ class SettingsTest(unittest.TestCase):
             clear=True,
         ):
             with self.assertRaisesRegex(ValueError, "true or false"):
+                Settings.from_env()
+
+    def test_ollama_memory_policy_reaches_the_translator(self) -> None:
+        for overrides, expected_prewarm, expected_keep_alive in (
+            ({}, False, "1m"),
+            ({"PIXIV_AT_OLLAMA_PREWARM_ENABLED": "true", "PIXIV_AT_OLLAMA_KEEP_ALIVE": "2m"}, True, "2m"),
+        ):
+            with self.subTest(overrides=overrides), patch.dict(
+                os.environ, {"PIXIV_AT_TRANSLATOR_PROVIDER": "ollama", **overrides}, clear=True
+            ):
+                pipeline = build_pipeline(Settings.from_env())
+            self.assertEqual(pipeline.translator.model, "translategemma:12b-it-q4_K_M")
+            self.assertEqual(pipeline.translator.prewarm_enabled, expected_prewarm)
+            self.assertEqual(pipeline.translator.keep_alive, expected_keep_alive)
+
+    def test_invalid_ollama_prewarm_boolean_is_rejected(self) -> None:
+        with patch.dict(os.environ, {"PIXIV_AT_OLLAMA_PREWARM_ENABLED": "sometimes"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "OLLAMA_PREWARM_ENABLED must be true or false"):
                 Settings.from_env()
 
     def test_manga_ocr_requires_paddle_detection(self) -> None:

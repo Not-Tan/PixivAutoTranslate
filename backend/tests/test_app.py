@@ -171,6 +171,14 @@ class AppApiTest(unittest.TestCase):
         self.assertIn("glossary_digest", payload)
         self.assertNotIn("translation_modes", payload)
 
+    def test_health_reports_ollama_idle_memory_policy(self) -> None:
+        configured = replace(app_module.settings, translator_provider="ollama", ollama_keep_alive="1m", ollama_prewarm_enabled=False)
+        with patch.object(app_module, "settings", configured):
+            payload = self.client.get("/health").json()
+        self.assertEqual(payload["ollama_keep_alive"], "1m")
+        self.assertFalse(payload["ollama_prewarm_enabled"])
+        self.assertEqual(payload["translation_model"], configured.ollama_model)
+
     def test_gemini_health_does_not_expose_api_key(self) -> None:
         configured = replace(app_module.settings, translator_provider="gemini", gemini_api_key="private-test-key")
         with patch.object(app_module, "settings", configured):
@@ -178,6 +186,8 @@ class AppApiTest(unittest.TestCase):
         self.assertEqual(response.json()["translation_model"], configured.gemini_model)
         self.assertEqual(response.json()["translation_location"], "cloud-text-only")
         self.assertTrue(response.json()["gemini_api_key_configured"])
+        self.assertIsNone(response.json()["ollama_keep_alive"])
+        self.assertIsNone(response.json()["ollama_prewarm_enabled"])
         self.assertNotIn("private-test-key", response.text)
 
     def test_gemini_job_and_png_cache_with_mocked_google_response(self) -> None:

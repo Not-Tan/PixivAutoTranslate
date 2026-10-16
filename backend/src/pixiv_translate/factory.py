@@ -42,6 +42,7 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
             base_url=settings.ollama_url,
             timeout_seconds=settings.ollama_timeout_seconds,
             keep_alive=settings.ollama_keep_alive,
+            prewarm_enabled=settings.ollama_prewarm_enabled,
             glossary=glossary,
         )
     elif settings.translator_provider == "gemini":

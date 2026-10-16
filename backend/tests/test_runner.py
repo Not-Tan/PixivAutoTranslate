@@ -5,10 +5,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from pixiv_translate.cache import ResultCache
 from pixiv_translate.models import PerformanceDiagnostics, TranslationResult
+from pixiv_translate.pipeline import TranslationPipeline
 from pixiv_translate.runner import JobAbandoned, JobPriority, TranslationRunner
+from pixiv_translate.translators import OllamaTranslator
 
 
 def result_for(source_url: str | None) -> TranslationResult:
@@ -245,6 +248,32 @@ class ResultCacheTest(unittest.TestCase):
 
 
 class TranslationRunnerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_disk_cache_survives_memory_policy_change_without_loading_ollama(self) -> None:
+        old_translator = OllamaTranslator(keep_alive="30m", prewarm_enabled=True)
+        old_translator._digest = "sha256:test"
+        variant = await old_translator.cache_identity()
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResultCache(directory, namespace="unchanged-pipeline")
+            content = b"previously translated image"
+            png = b"cached-png"
+            self.assertTrue(cache.put(cache.hash_content(content), None, rendered_result(png), variant))
+            # Simulate a restart with an empty in-memory cache and no loaded model.
+            translator = OllamaTranslator()
+            pipeline = TranslationPipeline(translator=translator)
+            runner = TranslationRunner(pipeline, ResultCache(directory, namespace="unchanged-pipeline"))
+            with patch.object(
+                translator, "_get_json", return_value={"models": [{"name": translator.model, "digest": "sha256:test"}]}
+            ) as get, patch.object(translator, "_post_json", return_value={"template": "{{ .Prompt }}"}) as post, patch.object(
+                pipeline, "process"
+            ) as process:
+                await pipeline.prewarm()
+                outcome = await runner.process(content, None, ignore_progress)
+            self.assertTrue(outcome.cache_hit)
+            self.assertEqual(outcome.rendered_image_bytes, png)
+            process.assert_not_called()
+            get.assert_called_once_with("/api/tags")
+            post.assert_called_once_with("/api/show", {"model": translator.model})
+
     async def test_completed_result_is_reused_without_running_pipeline(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             pipeline = FakePipeline()

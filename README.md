@@ -292,7 +292,8 @@ PIXIV_AT_OCR_RECOGNITION_BATCH_SIZE=8
 PIXIV_AT_OCR_RECOGNITION_MODEL=PP-OCRv5_server_rec
 PIXIV_AT_TRANSLATOR_PROVIDER=ollama
 PIXIV_AT_OLLAMA_MODEL=translategemma:12b-it-q4_K_M
-PIXIV_AT_OLLAMA_KEEP_ALIVE=30m
+PIXIV_AT_OLLAMA_PREWARM_ENABLED=false
+PIXIV_AT_OLLAMA_KEEP_ALIVE=1m
 PIXIV_AT_RESULT_CACHE_DIR=.cache/results
 PIXIV_AT_JOB_TIMEOUT_SECONDS=600
 PIXIV_AT_LOG_DIR=.cache/logs
@@ -429,11 +430,20 @@ result instantly. If raster loading fails or rendering is disabled, the existing
 DOM overlays remain the fallback and a small warning identifies the degraded
 display mode. PNG download and decoding share a ten-second timeout.
 
-The backend prewarms the configured PaddleOCR modules, optional Manga OCR
-refiner, and Ollama during application startup, so `Application startup complete`
-appears after the warmup attempt. `GET /health` reports each provider as `ready`,
-`disabled`, or includes its prewarm error. Warmup failures are non-fatal so
-configuration problems can still be inspected.
+The backend prewarms the configured PaddleOCR modules and optional Manga OCR
+refiner during application startup. Ollama model warmup is disabled by default:
+TranslateGemma loads on the first uncached translation, not when the backend
+starts. `GET /health` reports the translator as `on-demand (startup warmup disabled)`,
+along with `ollama_prewarm_enabled: false` and `ollama_keep_alive: "1m"`.
+These describe the configured policy, not whether a model is currently loaded;
+use `ollama ps` to check loaded models. Other providers report their own startup
+status, and OCR warmup failures remain non-fatal so configuration can be inspected.
+
+For local translation, the automatic launcher may still start the lightweight
+Ollama server. This does not load TranslateGemma's weights. After changing an
+existing `backend/.env`, restart the backend once for the new policy to apply.
+If using auto-start, end and run the **Pixiv AutoTranslate Backend** task in
+Windows Task Scheduler; otherwise restart the backend terminal command.
 
 ## Performance behavior
 
@@ -446,8 +456,15 @@ configuration problems can still be inspected.
   pages.
 - Recognition receives only padded text-region crops from the original image;
   vertical crops are rotated for the recognizer and processed in batches of 8.
-- Ollama translation and preload requests use `keep_alive: "30m"`, avoiding the
-  normal five-minute inactive unload during a reading session.
+- Ollama uses the same 12B TranslateGemma model, loaded only when translation is
+  needed. All inference requests (including prompt priming and repairs) use
+  `keep_alive: "1m"`: Ollama unloads the model after one minute idle, not during
+  active translation. The next uncached page then pays the model-loading cost.
+  Peak memory during translation is unchanged; this reduces idle memory use.
+  Cache hits and already displayed translations do not need model inference and
+  survive unloading. Auto-translate and translate-ahead jobs are real work and
+  can keep the model busy; turn off those options if you want strictly manual use.
+  `PIXIV_AT_OLLAMA_PREWARM_ENABLED=true` explicitly opts back into startup warmup.
 - One expensive image pipeline runs at a time. Additional auto-translate jobs
   remain queued instead of competing for CPU and memory, and report how many
   earlier pages they are waiting for. Already translated pages skip the queue.
