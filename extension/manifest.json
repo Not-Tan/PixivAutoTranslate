@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Pixiv AutoTranslate",
-  "version": "0.5.1",
-  "description": "Cleans and typesets Pixiv artwork with a local translation pipeline.",
+  "version": "0.6.0",
+  "description": "Cleans and typesets Pixiv artwork through a local backend with optional Gemini text translation.",
   "permissions": [
     "activeTab",
     "storage",
