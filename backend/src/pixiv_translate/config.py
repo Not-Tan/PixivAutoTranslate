@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import math
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -54,13 +56,23 @@ class Settings:
     log_dir: str
     job_timeout_seconds: float
     max_image_mb: int
+    gemini_api_key: str = field(default="", repr=False)
+    gemini_model: str = "gemini-3.8-flash"
+    gemini_timeout_seconds: float = 90
+    gemini_min_request_interval_seconds: float = 12
+
+    @property
+    def translation_model(self) -> str:
+        if self.translator_provider == "gemini":
+            return self.gemini_model
+        return self.ollama_model if self.translator_provider == "ollama" else "mock"
 
     @classmethod
     def from_env(cls) -> Settings:
         settings = cls(
             ocr_provider=_choice("PIXIV_AT_OCR_PROVIDER", "mock", {"mock", "paddleocr"}),
             translator_provider=_choice(
-                "PIXIV_AT_TRANSLATOR_PROVIDER", "mock", {"mock", "ollama"}
+                "PIXIV_AT_TRANSLATOR_PROVIDER", "mock", {"mock", "ollama", "gemini"}
             ),
             ocr_device=os.getenv("PIXIV_AT_OCR_DEVICE", "cpu").strip() or "cpu",
             model_cache_dir=os.getenv("PIXIV_AT_MODEL_CACHE_DIR", ".models").strip()
@@ -129,7 +141,21 @@ class Settings:
                 os.getenv("PIXIV_AT_JOB_TIMEOUT_SECONDS", "600")
             ),
             max_image_mb=int(os.getenv("PIXIV_AT_MAX_IMAGE_MB", "25")),
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_model=os.getenv("PIXIV_AT_GEMINI_MODEL", "gemini-3.8-flash").strip(),
+            gemini_timeout_seconds=float(os.getenv("PIXIV_AT_GEMINI_TIMEOUT_SECONDS", "90")),
+            gemini_min_request_interval_seconds=float(
+                os.getenv("PIXIV_AT_GEMINI_MIN_REQUEST_INTERVAL_SECONDS", "12")
+            ),
         )
+        if not re.fullmatch(r"gemini-[A-Za-z0-9._-]+", settings.gemini_model):
+            raise ValueError("PIXIV_AT_GEMINI_MODEL must be a Gemini model ID, not a URL.")
+        if not math.isfinite(settings.gemini_timeout_seconds) or not 1 <= settings.gemini_timeout_seconds <= 180:
+            raise ValueError("PIXIV_AT_GEMINI_TIMEOUT_SECONDS must be between 1 and 180.")
+        if not math.isfinite(settings.gemini_min_request_interval_seconds) or not 0 <= settings.gemini_min_request_interval_seconds <= 300:
+            raise ValueError("PIXIV_AT_GEMINI_MIN_REQUEST_INTERVAL_SECONDS must be between 0 and 300.")
+        if settings.translator_provider == "gemini" and settings.target_language.lower() != "english":
+            raise ValueError("The Gemini provider currently supports PIXIV_AT_TARGET_LANGUAGE=English only.")
         if settings.max_image_mb < 1:
             raise ValueError("PIXIV_AT_MAX_IMAGE_MB must be at least 1.")
         if settings.result_cache_max_mb < 0:
