@@ -7,6 +7,68 @@ The repository uses replaceable AI stages. It starts in a zero-download mock mod
 and includes opt-in PaddleOCR detection/recognition plus contextual translation
 through a local Ollama server.
 
+## Original-resolution OCR and recovery (0.5.1)
+
+- For Pixiv `img-master` previews, the extension asks Pixiv's artwork-page
+  metadata for the exact original URL (including the correct file extension).
+  Page metadata is shared across concurrent requests and cached briefly.
+  If metadata or the original is unavailable, times out, is not an image, or
+  exceeds 25 MiB, translation falls back to the displayed preview. Metadata
+  lookup is bounded to 3 seconds and the original image download to 8 seconds.
+- Detection still uses a reduced image, capped by
+  `PIXIV_AT_OCR_DETECTION_MAX_SIDE` (1920 by default). Paddle recognition and
+  Manga OCR use crops from the submitted full-resolution image. Original
+  downloads can increase transfer time and memory use; the model is unchanged.
+- Orientation and crop rotation now use actual pixel dimensions, including on
+  portrait and landscape pages. Region coordinates remain normalized for display.
+- Credible blank Paddle detections can use the existing Manga OCR budget of at
+  most four blocks per page. Recovery requires strong detector evidence,
+  Japanese output and plausible text length; failed recovery never creates a
+  cleanup patch. Readable neighbouring columns survive failed recovery.
+  Confident single Japanese characters are retained, while weak fragments need
+  matching nearby vertical text; isolated Latin/digit/punctuation noise is rejected.
+- Corrections reuse the completed job's actual source URL, even if the browser
+  still displays a resized preview. OCR, pre-render and rendered cache revisions
+  bypass old results; no manual cache deletion is necessary. Old corrections
+  are not migrated to the new OCR layout.
+
+Restart the backend, reload extension **0.5.1**, and fully refresh Pixiv tabs.
+Protocol 3 is unchanged. No models need downloading.
+
+## Region review and reusable stages (0.5.0)
+
+After translating an image, click **Inspect text** at its upper-right corner.
+Select a region in the panel or click one of the highlighted boxes on the image.
+The panel shows recognized Japanese, the OCR provider/confidence, and English.
+OCR confidence measures recognition confidence, not translation accuracy.
+
+- **Save English** applies your wording and re-renders the image without running
+  OCR or translation again.
+- **Correct OCR & translate** saves the Japanese correction and translates only
+  that region. The original OCR remains visible in the inspector.
+- **Retry translation** retries the selected region using its saved Japanese.
+
+If a model cannot translate a region after bounded repair, that region keeps its
+original Japanese and the other translations still display. A warning tells you
+how many regions need review. Provider errors before any translation is received
+still produce a clear job error. A review session expires with its backend job;
+use **Translate visible artwork** to reopen the cached image if that happens.
+Corrections from an outdated result are rejected rather than overwriting newer
+edits. Only the exact original image bytes can be submitted with a correction.
+
+OCR extraction and pre-render page translations are cached independently under
+`backend/.cache/results/stages` (or `stages` in your configured result-cache
+directory). This JSON-only cache is capped at 128 MiB and removes least recently
+used entries. A model/glossary change can reuse detection and recognition; a
+rendering change can reuse both OCR and translations. Refinement/grouping may
+run again when their configuration changes. Corrections survive restarts and
+refreshes within the same OCR/translation configuration; they are cached data,
+not a permanent export, and clearing/evicting the relevant caches removes them.
+Diagnostics expose `ocr_cache_hit` and `translation_cache_hit` separately.
+
+After updating: restart the backend, reload the unpacked extension (0.5.1), and
+refresh open Pixiv tabs. Protocol 3 remains compatible with existing clients.
+
 ## What is included
 
 - `extension/`: a build-free Manifest V3 extension for Pixiv.
@@ -215,8 +277,9 @@ English-only, and meet a conservative source/output completeness check. That
 check ignores elongation marks and repeated sound units, so `ドドドドドド` may
 become a single English word. Full-width Latin output such as `ＯＫ` is
 normalized to ASCII before validation and typesetting.
-Deficient regions are retried once; a second malformed, Japanese, tofu-box, or
-incomplete result fails clearly instead of being attached to the wrong box.
+Deficient regions receive one batch repair, then one isolated attempt per
+unresolved region. Valid translations are retained. Regions still missing valid
+English keep their original Japanese and report a reviewable error.
 
 Every prompt starts with the same fixed instructions (about 90 tokens), and
 reading them used to take 7–9 seconds per page on CPU. Gemma's sliding-window
@@ -318,7 +381,7 @@ any performance setting.
 
 ## Deterministic job completion
 
-Backend and extension `0.4.1` use job protocol `3`. The extension polls
+Backend and extension `0.5.1` use job protocol `3`. The extension polls
 the authoritative job snapshot immediately and every 750 milliseconds; each
 request is aborted after three seconds. Five consecutive request failures become
 an explicit backend-unreachable error. A cache hit may therefore be `completed`

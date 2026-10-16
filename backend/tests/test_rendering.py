@@ -143,7 +143,11 @@ class RasterRendererTest(unittest.TestCase):
             "",
         )
 
-        result = RasterRenderer(inpaint_worker=RedWorker()).render(image, [region])
+        # Isolate cleanup from typesetting while supplying a valid translation.
+        region.translated_text = "Forest"
+        renderer = RasterRenderer(inpaint_worker=RedWorker())
+        renderer._draw_translation = lambda *args: 7
+        result = renderer.render(image, [region])
         rendered = np.asarray(Image.open(BytesIO(result.image_bytes)).convert("RGB"))
         source = np.asarray(image)
 
@@ -173,7 +177,10 @@ class RasterRendererTest(unittest.TestCase):
             [first, second],
         )
 
-        result = RasterRenderer(inpaint_worker=object()).render(image, [region])
+        region.translated_text = "Forest"
+        renderer = RasterRenderer(inpaint_worker=object())
+        renderer._draw_translation = lambda *args: 7
+        result = renderer.render(image, [region])
         rendered = np.asarray(
             Image.open(BytesIO(result.image_bytes)).convert("RGB")
         )

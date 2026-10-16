@@ -1,3 +1,3 @@
-BACKEND_VERSION = "0.4.1"
-CACHE_PIPELINE_REVISION = "verified-ocr-glossary-v5"
+BACKEND_VERSION = "0.5.1"
+CACHE_PIPELINE_REVISION = "original-pixel-ocr-recovery-v6"
 PROTOCOL_VERSION = 3

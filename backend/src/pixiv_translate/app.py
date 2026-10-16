@@ -18,7 +18,7 @@ from .config import Settings
 from .factory import build_pipeline
 from .job_logging import configure_job_logger
 from .jobs import TERMINAL_STAGES, JobStore
-from .models import JobAccepted, JobSnapshot, JobStage
+from .models import JobAccepted, JobSnapshot, JobStage, RegionEdit, TranslationResult
 from .protocol import BACKEND_VERSION, CACHE_PIPELINE_REVISION, PROTOCOL_VERSION
 from .runner import JobAbandoned, JobPriority, RunOutcome, TranslationRunner
 
@@ -128,7 +128,7 @@ async def create_job(
             status_code=409,
             detail=(
                 "Fast mode was removed in Pixiv AutoTranslate 0.4.1. Restart the "
-                "backend, reload extension 0.4.1, and fully refresh every Pixiv tab."
+                "backend, reload extension 0.5.1, and fully refresh every Pixiv tab."
             ),
         )
     content_type = request.headers.get("content-type", "")
@@ -142,6 +142,7 @@ async def create_job(
         raise HTTPException(status_code=413, detail="Image exceeds the configured size limit.")
 
     job = store.create()
+    job.content_hash = ResultCache.hash_content(image_bytes)
     _schedule_log(
         {
             "event": "stage_transition",
@@ -181,6 +182,43 @@ async def get_job(job_id: str) -> JobSnapshot:
     store.touch(job_id)
     _publish_queue_position(job_id)
     return store.snapshot(job_id)
+
+
+@app.post("/v1/jobs/{job_id}/regions/{region_id}", response_model=JobAccepted, status_code=202)
+async def correct_region(
+    job_id: str, region_id: str, request: Request,
+    action: Literal["retry", "source", "translation"] = Query(),
+    text: str = Query(default="", max_length=8000),
+) -> JobAccepted:
+    previous = store.get(job_id)
+    if previous is None or previous.result is None:
+        raise HTTPException(409, "This review session expired. Translate the image again to reopen its cached result.")
+    if not any(region.id == region_id for region in previous.result.regions):
+        raise HTTPException(404, "Text region not found.")
+    try:
+        edit = RegionEdit(region_id=region_id, action=action, text=text)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    image_bytes = await request.body()
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, "Image exceeds the configured size limit.")
+    if not image_bytes or ResultCache.hash_content(image_bytes) != previous.content_hash:
+        raise HTTPException(409, "The source image changed. Translate it again before making corrections.")
+    baseline = previous.result.model_copy(deep=True)
+    baseline._rendered_image_bytes = None
+    store.touch(job_id)
+    job = store.create()
+    job.content_hash = previous.content_hash
+    task = asyncio.create_task(_run_job(
+        job.id, image_bytes, baseline.source_url, None,
+        correction=(baseline, edit),
+    ))
+    _track_task(task)
+    job_tasks[job.id] = task
+    task.add_done_callback(lambda _done, identifier=job.id: job_tasks.pop(identifier, None))
+    return JobAccepted(id=job.id, status_url=f"/v1/jobs/{job.id}",
+                       events_url=f"/v1/jobs/{job.id}/events", rendered_url=f"/v1/jobs/{job.id}/rendered",
+                       cancel_url=f"/v1/jobs/{job.id}/cancel")
 
 
 @app.post("/v1/jobs/{job_id}/cancel")
@@ -263,6 +301,7 @@ async def _run_job(
     source_url: str | None,
     download_ms: float | None,
     priority: JobPriority = JobPriority.VISIBLE,
+    correction: tuple[TranslationResult, RegionEdit] | None = None,
 ) -> None:
     async def progress(stage: JobStage, message: str, value: float, payload: dict | None) -> None:
         event = store.add_event(job_id, stage, message, value, payload)
@@ -284,6 +323,7 @@ async def _run_job(
         _schedule_log(record)
 
     try:
+        extra = {"correction": correction} if correction else {}
         outcome = await runner.process(
             image_bytes,
             source_url,
@@ -293,6 +333,7 @@ async def _run_job(
             still_wanted=lambda: _still_wanted(job_id),
             timeout_seconds=settings.job_timeout_seconds,
             priority=priority,
+            **extra,
         )
         result = outcome.result
         job = store.get(job_id)
@@ -303,7 +344,9 @@ async def _run_job(
             result,
             outcome.rendered_image_bytes,
             (
-                "Cached rendered translation is ready"
+                "Page ready; some regions need review (original Japanese retained)"
+                if any(region.translation_status == "failed" for region in result.regions)
+                else "Cached rendered translation is ready"
                 if outcome.cache_hit and result.rendered_image_available
                 else "Rendered translation is ready"
                 if result.rendered_image_available

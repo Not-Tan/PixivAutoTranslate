@@ -202,6 +202,8 @@ class RasterRenderer:
         bubble_detection_ms = 0.0
         text_mask_ms = 0.0
         for region in regions:
+            if region.translation_status == "failed" or not region.translated_text.strip():
+                continue
             raw_segment_boxes = [
                 self._pixel_box(box, width, height)
                 for box in (region.source_segment_bboxes or [region.source_bbox])
@@ -290,6 +292,18 @@ class RasterRenderer:
                 )
             )
         typesetting_ms = (perf_counter() - typesetting_started) * 1000
+
+        # Failed regions keep their original pixels, even if a neighboring
+        # successful region's expanded cleanup or English overlaps them.
+        updated_by_id = {region.id: region for region in updated_regions}
+        for region in regions:
+            if region.id not in updated_by_id:
+                for box in region.source_segment_bboxes or [region.source_bbox]:
+                    pixels = self._expand_segment_box(self._pixel_box(box, width, height), width, height)
+                    bounds = (pixels.left, pixels.top, pixels.right, pixels.bottom)
+                    canvas.paste(original.crop(bounds), bounds[:2])
+                updated_by_id[region.id] = region.model_copy(update={"cleanup_mode": "none", "bubble_bbox": None})
+        updated_regions = [updated_by_id[region.id] for region in regions]
 
         encoding_started = perf_counter()
         output = BytesIO()

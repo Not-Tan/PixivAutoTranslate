@@ -94,10 +94,25 @@ class ImageOverlay {
           font-size: 8px; line-height: 1.2;
         }
         .hidden { display: none; }
+        .inspect { position: absolute; top: 8px; right: 8px; pointer-events: auto; cursor: pointer;
+          border: 1px solid #b9c6d5; border-radius: 7px; padding: 7px 10px; background: #fffffff0;
+          color: #163d62; font: 600 12px system-ui; z-index: 2; }
+        .inspect:disabled { opacity: .5; cursor: wait; }
+        .review-hit { position: absolute; pointer-events: auto; background: #168de51a; border: 2px solid #168de5;
+          cursor: pointer; z-index: 1; padding: 0; box-sizing: border-box; }
+        .review-hit.selected { border-color: #ff9900; background: #ff990033; }
       </style>
       <div class="root"><div class="status">Queued...</div></div>`;
     this.root = this.shadow.querySelector(".root");
     this.status = this.shadow.querySelector(".status");
+    this.inspectButton = document.createElement("button");
+    this.inspectButton.className = "inspect hidden";
+    this.inspectButton.textContent = "Inspect text";
+    this.inspectButton.addEventListener("click", () => this.openInspector());
+    this.root.append(this.inspectButton);
+    this.inspector = null;
+    this.result = null;
+    this.completedJobId = null;
     document.documentElement.append(this.host);
     this.resizeObserver = new ResizeObserver(() => this.fitRegions());
     this.resizeObserver.observe(this.host);
@@ -121,6 +136,7 @@ class ImageOverlay {
       height: `${rect.height}px`,
       display: settings.showTranslations && exposed ? "block" : "none",
     });
+    if (!exposed || !settings.showTranslations) this.inspector?.close();
   }
 
   setProgress(event) {
@@ -147,10 +163,16 @@ class ImageOverlay {
       if (display.objectUrl) URL.revokeObjectURL(display.objectUrl);
       return;
     }
+    this.result = result;
+    this.inspectButton.classList.toggle("hidden", !result.regions?.length);
+    this.inspectButton.disabled = false;
+    this.inspector?.update(result);
+    if (this.inspector) this.showReviewBoxes();
     if (display.mode === "raster") {
       this.rasterObjectUrl = display.objectUrl;
       this.root.prepend(display.image);
       this.status.classList.add("hidden");
+      this.showPartialWarning();
       return;
     }
     if (display.error) {
@@ -161,10 +183,12 @@ class ImageOverlay {
     }
     this.revokeRasterUrl();
     this.renderDomRegions(result, display.warning);
+    this.showPartialWarning();
   }
 
   renderDomRegions(result, warning = null) {
     for (const region of result.regions || []) {
+      if (region.translation_status === "failed" || !region.translated_text?.trim()) continue;
       const node = document.createElement("div");
       node.className = "region";
       const paragraph = String(region.translated_text || "")
@@ -209,6 +233,8 @@ class ImageOverlay {
     this.jobWatcher?.cancel();
     this.jobWatcher = null;
     this.jobToken += 1;
+    this.inspectButton.disabled = true;
+    this.inspector?.setBusy(true);
     return this.jobToken;
   }
 
@@ -252,9 +278,50 @@ class ImageOverlay {
   fail(message) {
     this.status.className = "status error";
     this.status.textContent = message;
+    this.inspectButton.disabled = false;
+    this.inspector?.showError(message);
+  }
+
+  showPartialWarning() {
+    const count = this.result?.regions.filter((r) => r.translation_status === "failed").length || 0;
+    if (count) {
+      this.status.className = "status warning";
+      this.status.textContent = `${count} region(s) need review. Original Japanese retained. Use Inspect text.`;
+    }
+  }
+
+  openInspector() {
+    if (!this.result || this.isWorking()) return;
+    if (this.inspector) return this.inspector.close();
+    this.inspector = globalThis.PixivAutoTranslateInspector.open({
+      result: this.result,
+      onSubmit: (edit) => reviseImage(this, edit),
+      onSelect: (id) => { this.selectedRegion = id; this.showReviewBoxes(); },
+      onClose: () => {
+        this.inspector = null;
+        this.root.querySelectorAll(".review-hit").forEach((node) => node.remove());
+        this.inspectButton.focus();
+      },
+    });
+    this.showReviewBoxes();
+  }
+
+  showReviewBoxes() {
+    this.root.querySelectorAll(".review-hit").forEach((node) => node.remove());
+    for (const [index, region] of (this.result?.regions || []).entries()) {
+      const node = document.createElement("button");
+      node.className = `review-hit${region.id === this.selectedRegion ? " selected" : ""}`;
+      node.setAttribute("aria-label", `Inspect region ${index + 1}`);
+      const box = region.source_bbox;
+      Object.assign(node.style, { left: `${box.x * 100}%`, top: `${box.y * 100}%`,
+        width: `${box.width * 100}%`, height: `${box.height * 100}%` });
+      node.addEventListener("click", () => this.inspector?.select(region.id));
+      this.root.append(node);
+    }
   }
 
   destroy() {
+    this.inspector?.close();
     this.resizeObserver.disconnect();
     this.jobToken += 1;
     this.jobWatcher?.cancel();
@@ -397,6 +464,7 @@ async function translateImage(image, force = false) {
     response = await chrome.runtime.sendMessage({
       type: "PIXIV_AT_SUBMIT_IMAGE",
       imageUrl,
+      imageSize: { width: image.naturalWidth, height: image.naturalHeight },
     });
   } catch (_error) {
     if (overlay.isCurrentJob(jobToken)) {
@@ -422,6 +490,27 @@ async function translateImage(image, force = false) {
   watchJob(response.job, overlay, jobToken);
 }
 
+async function reviseImage(overlay, edit) {
+  if (overlay.isWorking()) throw new Error("Wait for the current update to finish.");
+  const jobToken = overlay.beginJob();
+  overlay.submittingToken = jobToken;
+  overlay.status.className = "status";
+  overlay.status.textContent = "Submitting region correction…";
+  try {
+    const reply = await chrome.runtime.sendMessage({
+      type: "PIXIV_AT_EDIT_REGION", imageUrl: overlay.result?.source_url || overlay.image.currentSrc || overlay.image.src,
+      jobId: overlay.completedJobId, ...edit,
+    });
+    if (!overlay.isCurrentJob(jobToken)) return;
+    if (!reply?.ok) throw new Error(reply?.error || "Backend did not accept the correction.");
+    watchJob(reply.job, overlay, jobToken);
+  } catch (error) {
+    if (overlay.isCurrentJob(jobToken)) overlay.fail(error.message || "Reload this Pixiv tab and retry.");
+  } finally {
+    if (overlay.submittingToken === jobToken) overlay.submittingToken = null;
+  }
+}
+
 function watchJob(job, overlay, jobToken) {
   const backend = settings.backendUrl.replace(/\/$/, "");
   let watcher;
@@ -436,6 +525,7 @@ function watchJob(job, overlay, jobToken) {
     onCompleted(result) {
       if (!overlay.isCurrentJob(jobToken) || overlay.jobWatcher !== watcher) return;
       overlay.clearJobWatcher(jobToken, watcher);
+      overlay.completedJobId = job.id;
       logDiagnostics(result);
       const renderedUrl = job.rendered_url
         ? `${backend}${job.rendered_url}`

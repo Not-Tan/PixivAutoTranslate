@@ -5,6 +5,8 @@ from .pipeline import TranslationPipeline
 from .refiners import MangaOcrRefiner
 from .rendering import RasterRenderer
 from .translators import MockTranslator, OllamaTranslator
+from .stage_cache import StageCache
+from pathlib import Path
 
 
 def build_pipeline(settings: Settings) -> TranslationPipeline:
@@ -57,5 +59,15 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
         block_refiner=block_refiner,
         renderer=renderer,
         glossary=glossary,
+        stage_cache=StageCache(Path(settings.result_cache_dir) / "stages"),
+        ocr_namespace=StageCache.key(
+            "ocr-v2-pixel-recovery", settings.ocr_provider, settings.ocr_recognition_model,
+            settings.ocr_detection_max_side, settings.ocr_recognition_batch_size, settings.ocr_device,
+        ),
+        page_namespace=StageCache.key(
+            "grouping-v1", settings.manga_ocr_enabled, settings.manga_ocr_model,
+            settings.manga_ocr_confidence_threshold, settings.manga_ocr_padding_ratio,
+            settings.manga_ocr_max_blocks_per_page, settings.target_language, glossary.digest,
+        ),
     )
     return pipeline

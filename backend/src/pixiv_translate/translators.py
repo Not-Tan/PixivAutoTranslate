@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Protocol
 from urllib.error import HTTPError, URLError
@@ -34,6 +34,7 @@ class TranslationTimings:
 class TranslationOutput:
     texts: list[str]
     timings: TranslationTimings
+    errors: dict[int, str] = field(default_factory=dict)
 
 
 class Translator(Protocol):
@@ -144,6 +145,15 @@ class OllamaTranslator:
         responses: list[dict] = []
         expected_ids = list(range(len(ordered_text)))
         repair_count = 0
+        recovery_error = None
+
+        async def repair(items: list[tuple[int, str]]) -> dict:
+            nonlocal recovery_error
+            try:
+                return await asyncio.to_thread(self._request, items, True)
+            except (RuntimeError, OSError) as exc:
+                recovery_error = str(exc)
+                return {}
 
         response = await asyncio.to_thread(
             self._request,
@@ -165,11 +175,7 @@ class OllamaTranslator:
         if deficient:
             repair_count += 1
             repair_items = [(index, ordered_text[index]) for index in deficient]
-            repair_response = await asyncio.to_thread(
-                self._request,
-                repair_items,
-                True,
-            )
+            repair_response = await repair(repair_items)
             responses.append(repair_response)
             repaired = self._parse_available_marked(repair_response, deficient)
             if len(deficient) == 1 and deficient[0] not in repaired:
@@ -189,12 +195,10 @@ class OllamaTranslator:
         # remaining regions one at a time. With a single source region, an
         # unmarked English answer has exactly one safe destination.
         for identifier in self._deficient_ids(parsed, ordered_text, expected_ids):
+            if recovery_error:
+                break
             repair_count += 1
-            isolated_response = await asyncio.to_thread(
-                self._request,
-                [(identifier, ordered_text[identifier])],
-                True,
-            )
+            isolated_response = await repair([(identifier, ordered_text[identifier])])
             responses.append(isolated_response)
             candidate = self._parse_single_candidate(
                 isolated_response,
@@ -208,12 +212,10 @@ class OllamaTranslator:
                 parsed[identifier] = candidate
 
         final_deficient = self._deficient_ids(parsed, ordered_text, expected_ids)
-        if final_deficient:
-            identifiers = ", ".join(str(value) for value in final_deficient)
-            raise RuntimeError(
-                "TranslateGemma returned incomplete, untranslated, or non-English "
-                f"text for region(s): {identifiers}, including after isolated recovery."
-            )
+        errors = {
+            identifier: recovery_error or "The model returned incomplete or invalid English after recovery. Correct the OCR or retry this region."
+            for identifier in final_deficient
+        }
 
         if self._digest is None:
             try:
@@ -224,7 +226,8 @@ class OllamaTranslator:
         eval_ms = self._sum_milliseconds(responses, "eval_duration")
         output_tokens = self._sum_counts(responses, "eval_count")
         return TranslationOutput(
-            texts=[parsed[index] for index in expected_ids],
+            texts=[parsed.get(index, "") if index not in errors else "" for index in expected_ids],
+            errors=errors,
             timings=TranslationTimings(
                 total_ms=(perf_counter() - started) * 1000,
                 ollama_total_ms=self._sum_milliseconds(responses, "total_duration"),

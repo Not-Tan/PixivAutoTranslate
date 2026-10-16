@@ -14,6 +14,8 @@ const fields = {
 const translateAll = document.querySelector("#translateAll");
 const status = document.querySelector("#status");
 const BATCH_REASONS = {
+  "no-tab": "Open a Pixiv artwork page first.",
+  stale: "Reload this extension at chrome://extensions, then refresh this tab.",
   "no-image": "Open a multi-page artwork page.",
   "no-work": "Open a Pixiv artwork page first.",
   "single-page": "This work has a single page.",
@@ -51,23 +53,27 @@ async function pixivTab() {
   return tab?.id && tab.url?.startsWith("https://www.pixiv.net/") ? tab : null;
 }
 
+// Distinguishes "not a Pixiv tab" from "this tab is running no, or an outdated,
+// content script", because the fix for each is completely different.
 async function sendToTab(message) {
   const tab = await pixivTab();
-  if (!tab) return null;
+  if (!tab) return { unreachable: "no-tab" };
   try {
-    return await chrome.tabs.sendMessage(tab.id, message);
+    // A content script from before this version has no listener for the batch
+    // messages, so it never answers and the port closes.
+    return (await chrome.tabs.sendMessage(tab.id, message)) ?? { unreachable: "stale" };
   } catch (_error) {
-    return null;
+    return { unreachable: "stale" };
   }
 }
 
 // Returns the hint that belongs under the button for this state.
 function describeBatch(reply) {
-  if (!reply) {
+  if (reply?.unreachable) {
     translateAll.disabled = true;
     translateAll.textContent = "Translate all pages";
     delete translateAll.dataset.running;
-    return BATCH_REASONS["no-work"];
+    return BATCH_REASONS[reply.unreachable];
   }
   const { state, work } = reply;
   if (state.active) {
@@ -125,8 +131,8 @@ translateAll.addEventListener("click", async () => {
   const reply = await sendToTab({
     type: running ? "PIXIV_AT_BATCH_STOP" : "PIXIV_AT_BATCH_START",
   });
-  if (!reply) {
-    setStatus("Reload this Pixiv tab, then try again.");
+  if (reply?.unreachable) {
+    setStatus(BATCH_REASONS[reply.unreachable]);
   } else if (running) {
     // The page already processing finishes into the cache; only queued ones drop.
     setStatus("Stopping after the current page.");

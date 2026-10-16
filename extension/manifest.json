@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pixiv AutoTranslate",
-  "version": "0.4.1",
+  "version": "0.5.1",
   "description": "Cleans and typesets Pixiv artwork with a local translation pipeline.",
   "permissions": [
     "activeTab",
@@ -33,6 +33,7 @@
         "prefetch.js",
         "page-count.js",
         "batch.js",
+        "region-inspector.js",
         "content-script.js"
       ],
       "run_at": "document_idle"

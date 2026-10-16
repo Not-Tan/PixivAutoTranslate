@@ -119,6 +119,39 @@ const settle = async (turns = 12) => {
   // Away from an artwork page there is nothing to translate in bulk.
   assert.equal(fields["#translateAll"].disabled, true);
   assert.equal(fields["#translateAll"].textContent, "Translate all pages");
+  assert.equal(fields["#status"].textContent, "Saved", "an action message outranks the hint");
+
+  // A content script from before this version has no batch listener, so the
+  // port closes without a reply. That must not be reported as a wrong page.
+  tabs = [{ id: 7, url: "https://www.pixiv.net/en/artworks/137104895" }];
+  const workingSendMessage = chrome.tabs.sendMessage;
+  chrome.tabs.sendMessage = async (_id, message) => {
+    sent.push(message);
+    if (message.type.startsWith("PIXIV_AT_BATCH_")) {
+      throw new Error("Could not establish connection.");
+    }
+    return { ok: true };
+  };
+  fields["#translateAll"].dispatch("click");
+  await settle();
+  assert.equal(
+    fields["#status"].textContent,
+    "Reload this extension at chrome://extensions, then refresh this tab."
+  );
+  assert.equal(fields["#translateAll"].disabled, true);
+
+  // An old listener that returns nothing at all resolves undefined instead.
+  chrome.tabs.sendMessage = async (_id, message) => {
+    sent.push(message);
+    return message.type.startsWith("PIXIV_AT_BATCH_") ? undefined : { ok: true };
+  };
+  fields["#translateAll"].dispatch("click");
+  await settle();
+  assert.equal(
+    fields["#status"].textContent,
+    "Reload this extension at chrome://extensions, then refresh this tab."
+  );
+  chrome.tabs.sendMessage = workingSendMessage;
 
   // A multi-page work names its page count on the button.
   tabs = [{ id: 7, url: "https://www.pixiv.net/en/artworks/137104895" }];

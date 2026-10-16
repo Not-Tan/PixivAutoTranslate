@@ -56,6 +56,9 @@ class TextRegion(BaseModel):
     source_segments: list[str] = Field(default_factory=list)
     source_segment_bboxes: list[BoundingBox] = Field(default_factory=list)
     translated_text: str
+    translation_status: Literal["translated", "failed", "edited"] = "translated"
+    translation_error: str | None = None
+    original_source_text: str | None = None
     confidence: float = Field(ge=0, le=1)
     orientation: Literal["vertical", "horizontal", "unknown"] = "unknown"
     recognition_provider: Literal["mock", "paddleocr", "mangaocr"] = "paddleocr"
@@ -77,6 +80,8 @@ class PerformanceDiagnostics(BaseModel):
     """Wall-clock and provider-reported durations, expressed in milliseconds."""
 
     cache_hit: bool = False
+    ocr_cache_hit: bool = False
+    translation_cache_hit: bool = False
     cache_lookup_ms: float | None = Field(default=None, ge=0)
     image_download_ms: float | None = Field(default=None, ge=0)
     image_decode_ms: float | None = Field(default=None, ge=0)
@@ -125,11 +130,25 @@ class TranslationResult(BaseModel):
     image_height: int = Field(gt=0)
     source_url: str | None = None
     translation_model: str = "mock"
+    edit_revision: int = 0
     regions: list[TextRegion]
     rendered_image_available: bool = False
     diagnostics: PerformanceDiagnostics = Field(default_factory=PerformanceDiagnostics)
 
     _rendered_image_bytes: bytes | None = PrivateAttr(default=None)
+
+
+class RegionEdit(BaseModel):
+    region_id: str = Field(pattern=r"^region-[1-9][0-9]*$")
+    action: Literal["retry", "source", "translation"]
+    text: str = Field(default="", max_length=8000)
+
+    @model_validator(mode="after")
+    def require_text(self) -> RegionEdit:
+        self.text = self.text.strip()
+        if self.action != "retry" and not self.text:
+            raise ValueError("A correction cannot be empty.")
+        return self
 
 
 class JobEvent(BaseModel):

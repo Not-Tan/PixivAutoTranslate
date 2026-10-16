@@ -9,7 +9,7 @@ from enum import IntEnum
 from time import perf_counter
 
 from .cache import ResultCache
-from .models import JobStage, TranslationResult
+from .models import JobStage, TranslationResult, RegionEdit
 from .pipeline import ProgressCallback, TranslationPipeline
 
 
@@ -76,6 +76,7 @@ class TranslationRunner:
         still_wanted: Callable[[], bool] | None = None,
         timeout_seconds: float | None = None,
         priority: JobPriority = JobPriority.VISIBLE,
+        correction: tuple[TranslationResult, RegionEdit] | None = None,
     ) -> RunOutcome:
         content_hash = self.result_cache.hash_content(image_bytes)
         cache_identity = getattr(self.pipeline, "cache_identity", None)
@@ -85,7 +86,7 @@ class TranslationRunner:
             else self.pipeline.__class__.__name__
         )
         # An already translated page never waits behind unrelated queued work.
-        cached = await self._cached_outcome(
+        cached = None if correction else await self._cached_outcome(
             image_bytes,
             content_hash,
             source_url,
@@ -106,6 +107,14 @@ class TranslationRunner:
             # The watchdog bounds this job's own work, never its wait in the queue,
             # and cancelling a hung job frees the queue for the next page.
             async with asyncio.timeout(timeout_seconds):
+                if correction is not None:
+                    previous, edit = correction
+                    latest = await asyncio.to_thread(self.result_cache.get, content_hash, source_url, variant)
+                    if latest is not None and latest.edit_revision != previous.edit_revision:
+                        raise ValueError("This page has newer corrections. Translate the image again to load them before editing.")
+                    result = await self.pipeline.revise(image_bytes, previous, edit, on_progress)
+                    await asyncio.to_thread(self.result_cache.put, content_hash, source_url, result, variant)
+                    return RunOutcome(result, False, content_hash, result._rendered_image_bytes)
                 return await self._process_exclusively(
                     image_bytes,
                     content_hash,

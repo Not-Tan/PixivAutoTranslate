@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import re
 from difflib import SequenceMatcher
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from time import perf_counter
 from typing import Awaitable, Callable
 
 from PIL import Image, ImageFilter, UnidentifiedImageError
+from pydantic import TypeAdapter
 
 from .glossary import TranslationGlossary
 from .models import (
@@ -18,11 +20,13 @@ from .models import (
     PerformanceDiagnostics,
     TextRegion,
     TranslationResult,
+    RegionEdit,
 )
-from .ocr import MockTextExtractor, RecognizedRegion, TextExtractor
+from .ocr import MockTextExtractor, RecognizedRegion, TextExtractor, OcrExtraction, OcrTimings, PaddleOcrExtractor, is_recovery_candidate
 from .refiners import BlockRefiner, RefinementTimings
 from .rendering import RasterRenderer, RasterTimings
 from .translators import MockTranslator, Translator
+from .stage_cache import StageCache
 
 try:
     import numpy as np
@@ -66,12 +70,71 @@ class TranslationPipeline:
         block_refiner: BlockRefiner | None = None,
         renderer: RasterRenderer | None = None,
         glossary: TranslationGlossary | None = None,
+        stage_cache: StageCache | None = None,
+        ocr_namespace: str = "default",
+        page_namespace: str = "default",
     ) -> None:
         self.extractor = extractor or MockTextExtractor()
         self.translator = translator or MockTranslator()
         self.block_refiner = block_refiner
         self.renderer = renderer
         self.glossary = glossary or TranslationGlossary()
+        self.stage_cache = stage_cache
+        self.ocr_namespace = ocr_namespace
+        self.page_namespace = page_namespace
+
+    async def page_key(self, image_bytes: bytes) -> str:
+        return StageCache.key("page-v2-pixel-recovery", hashlib.sha256(image_bytes).hexdigest(), self.ocr_namespace,
+                              self.page_namespace, await self.cache_identity())
+
+    async def save_page(self, image_bytes: bytes, result: TranslationResult) -> None:
+        if self.stage_cache is not None:
+            payload = result.model_dump(mode="json")
+            payload["rendered_image_available"] = False
+            await asyncio.to_thread(self.stage_cache.put, "page", await self.page_key(image_bytes), payload)
+
+    async def revise(self, image_bytes: bytes, previous: TranslationResult, edit: RegionEdit,
+                     on_progress: ProgressCallback) -> TranslationResult:
+        result = previous.model_copy(deep=True)
+        result._rendered_image_bytes = None
+        result.rendered_image_available = False
+        result.diagnostics = PerformanceDiagnostics(ocr_cache_hit=True, translation_cache_hit=True)
+        region = next((item for item in result.regions if item.id == edit.region_id), None)
+        if region is None:
+            raise ValueError("This text region no longer exists. Translate the image again.")
+        if edit.action == "source":
+            region.original_source_text = region.original_source_text or region.source_text
+            region.source_text = edit.text
+        if edit.action == "translation":
+            region.translated_text = edit.text
+            region.translation_status = "edited"
+            region.translation_error = None
+        else:
+            await on_progress(JobStage.TRANSLATING, "Translating the selected region; keeping other regions", 0.65, None)
+            try:
+                output = await self.translator.translate([region.source_text])
+                if len(output.texts) != 1:
+                    raise ValueError("Translator returned an invalid region count.")
+                region.translated_text = output.texts[0]
+                region.translation_error = output.errors.get(0)
+                region.translation_status = "failed" if region.translation_error or not region.translated_text else "translated"
+                result.diagnostics.translation_total_ms = output.timings.total_ms
+                result.diagnostics.translation_repair_count = output.timings.repair_count
+            except (RuntimeError, OSError, ValueError) as exc:
+                region.translated_text = ""
+                region.translation_status = "failed"
+                region.translation_error = str(exc)
+            result.diagnostics.translation_cache_hit = False
+        if region.translation_status == "failed":
+            region.cleanup_mode = "none"
+            region.bubble_bbox = None
+            region.covered_pixels = 0
+            region.typeset_font_size = None
+        result.edit_revision += 1
+        await on_progress(JobStage.INPAINTING, "Rendering the corrected page", 0.85, None)
+        await self.render_cached(image_bytes, result)
+        await self.save_page(image_bytes, result)
+        return result
 
     async def prewarm(self) -> dict[str, str]:
         """Load provider models before the first artwork request."""
@@ -114,14 +177,48 @@ class TranslationPipeline:
             raise ValueError("The submitted body is not a supported image.") from exc
         image_decode_ms = (perf_counter() - decode_started) * 1000
 
+        if self.stage_cache is not None:
+            cached_page = await asyncio.to_thread(self.stage_cache.get, "page", await self.page_key(image_bytes))
+            if cached_page is not None:
+                try:
+                    result = TranslationResult.model_validate(cached_page)
+                except ValueError:
+                    result = None
+                if result is not None:
+                    result.source_url = source_url
+                    result.diagnostics = PerformanceDiagnostics(
+                        ocr_cache_hit=True, translation_cache_hit=True,
+                        image_download_ms=image_download_ms, image_decode_ms=image_decode_ms,
+                        ocr_total_ms=0, translation_total_ms=0,
+                    )
+                    await on_progress(JobStage.INPAINTING, "Reusing OCR and translation; rendering page", 0.85, None)
+                    await self.render_cached(image_bytes, result)
+                    result.diagnostics.backend_pipeline_ms = (perf_counter() - pipeline_started) * 1000
+                    return result
+
         await on_progress(JobStage.DETECTING, "Detecting manga text regions", 0.15, None)
-        extraction = await self.extractor.extract(image)
+        ocr_key = StageCache.key("ocr-v2-pixel-recovery", hashlib.sha256(image_bytes).hexdigest(), self.ocr_namespace)
+        extraction = None
+        if self.stage_cache is not None:
+            cached_ocr = await asyncio.to_thread(self.stage_cache.get, "ocr", ocr_key)
+            if cached_ocr is not None:
+                try:
+                    extraction = TypeAdapter(OcrExtraction).validate_python(cached_ocr)
+                    extraction = OcrExtraction(extraction.regions, OcrTimings())
+                except ValueError:
+                    pass
+        ocr_cache_hit = extraction is not None
+        if extraction is None:
+            extraction = await self.extractor.extract(image)
+            if self.stage_cache is not None:
+                await asyncio.to_thread(self.stage_cache.put, "ocr", ocr_key,
+                                        TypeAdapter(OcrExtraction).dump_python(extraction, mode="json"))
         raw_regions = extraction.regions
         deduplicated_regions = self._deduplicate_overlapping_regions(raw_regions)
         candidate_regions = [
             region
             for region in deduplicated_regions
-            if self._keep_refinement_candidate(region)
+            if self._keep_refinement_candidate(region, deduplicated_regions, image)
         ]
         text_blocks = self._group_vertical_text_blocks(candidate_regions, image)
         ordered = self._japanese_reading_order(text_blocks)
@@ -136,6 +233,9 @@ class TranslationPipeline:
             refinement = await self.block_refiner.refine(image, ordered)
             ordered = refinement.regions
             refinement_timings = refinement.timings
+        # Failed recovery must neither hide unread pixels nor discard readable
+        # neighbours that happened to share a grouped block with a blank line.
+        ordered = self._readable_after_recovery(ordered, image.size)
         block_count_before_filter = len(ordered)
         ordered = [region for region in ordered if self._keep_text_block(region)]
         filtered_blocks = block_count_before_filter - len(ordered)
@@ -180,6 +280,7 @@ class TranslationPipeline:
                         "confidence": region.confidence,
                         "orientation": region.orientation,
                         "recognition_provider": region.recognition_provider,
+                        "recognition_missing": region.recognition_missing,
                         "source_bbox": region.bbox.model_dump(),
                         "source_segment_bboxes": [
                             box.model_dump()
@@ -227,6 +328,8 @@ class TranslationPipeline:
                     region.source_segments or (region.source_text,)
                 ),
                 translated_text=translated,
+                translation_status="failed" if index in translation.errors or not translated.strip() else "translated",
+                translation_error=translation.errors.get(index),
                 confidence=region.confidence,
                 orientation=region.orientation,
                 recognition_provider=region.recognition_provider,
@@ -248,6 +351,12 @@ class TranslationPipeline:
         )
         raster_timings = RasterTimings()
         rendered_image: bytes | None = None
+        # Save text before rendering, so a rendering failure can reuse all AI work.
+        text_result = TranslationResult(
+            image_width=image.width, image_height=image.height, source_url=source_url,
+            translation_model=translation.timings.model, regions=result_regions,
+        )
+        await self.save_page(image_bytes, text_result)
         if self.renderer is not None:
             rasterization = await asyncio.to_thread(
                 self.renderer.render,
@@ -259,6 +368,7 @@ class TranslationPipeline:
             rendered_image = rasterization.image_bytes
 
         diagnostics = PerformanceDiagnostics(
+            ocr_cache_hit=ocr_cache_hit,
             image_download_ms=image_download_ms,
             image_decode_ms=image_decode_ms,
             ocr_model_load_ms=extraction.timings.model_load_ms,
@@ -318,11 +428,19 @@ class TranslationPipeline:
 
     @classmethod
     def _keep_text_block(cls, region: RecognizedRegion) -> bool:
+        if region.recognition_missing:
+            return False
         compact = "".join(region.source_text.split())
         if not compact:
             return False
 
         area = region.bbox.width * region.bbox.height
+        if len(compact) == 1:
+            return (
+                cls._single_japanese_character(compact)
+                and region.confidence >= 0.75
+                and area >= 0.0005
+            )
         if area < cls.MIN_TINY_BLOCK_AREA:
             return (
                 region.confidence >= cls.MIN_TINY_BLOCK_CONFIDENCE
@@ -345,8 +463,14 @@ class TranslationPipeline:
         return True
 
     @classmethod
-    def _keep_refinement_candidate(cls, region: RecognizedRegion) -> bool:
+    def _keep_refinement_candidate(
+        cls, region: RecognizedRegion,
+        neighbors: list[RecognizedRegion] | None = None,
+        image: Image.Image | None = None,
+    ) -> bool:
         """Discard isolated recognition noise before it can consume Manga OCR."""
+        if region.recognition_missing:
+            return is_recovery_candidate(region)
         compact = "".join(region.source_text.split())
         if not compact:
             return False
@@ -356,10 +480,52 @@ class TranslationPipeline:
                 and region.bbox.width * region.bbox.height >= 0.003
             )
         if len(compact) < 2:
-            return False
+            if not cls._single_japanese_character(compact):
+                return False
+            area = region.bbox.width * region.bbox.height
+            if region.confidence >= 0.75 and area >= 0.0005:
+                return True
+            # A weaker, small character can be a fragment of a nearby column.
+            # Keep it only with supporting geometry AND matching ink; grouping
+            # below will join it to that reading rather than treating it alone.
+            if region.confidence < 0.55 or area < 0.0001 or region.orientation != "vertical":
+                return False
+            style = cls._ink_style_signature(image, region.bbox)
+            return any(
+                other is not region and not other.recognition_missing
+                and other.orientation == "vertical" and other.confidence >= 0.70
+                and len("".join(other.source_text.split())) >= 2
+                and cls._JAPANESE_TEXT.search(other.source_text)
+                and cls._vertical_regions_are_neighbors(
+                    region, other, style, cls._ink_style_signature(image, other.bbox)
+                )
+                for other in (neighbors or [])
+            )
         if cls._JAPANESE_TEXT.search(compact):
             return True
         return len(compact) >= 2 and region.confidence >= 0.70
+
+    @classmethod
+    def _single_japanese_character(cls, text: str) -> bool:
+        return len(text) == 1 and text.isalnum() and bool(cls._JAPANESE_TEXT.fullmatch(text))
+
+    @classmethod
+    def _readable_after_recovery(
+        cls, regions: list[RecognizedRegion], image_size: tuple[int, int],
+    ) -> list[RecognizedRegion]:
+        readable = []
+        for region in regions:
+            if not region.recognition_missing:
+                readable.append(region)
+                continue
+            for text, bbox in zip(region.source_segments, region.source_segment_bboxes):
+                if text.strip():
+                    readable.append(replace(
+                        region, bbox=bbox, source_text=text, source_segments=(text,),
+                        source_segment_bboxes=(bbox,), recognition_missing=False,
+                        orientation=PaddleOcrExtractor._orientation(bbox, image_size),
+                    ))
+        return cls._japanese_reading_order(readable)
 
     @classmethod
     def _deduplicate_overlapping_regions(
@@ -368,7 +534,7 @@ class TranslationPipeline:
     ) -> list[RecognizedRegion]:
         """Keep the strongest of two readings of substantially the same pixels."""
         retained: list[RecognizedRegion] = []
-        for candidate in sorted(regions, key=lambda item: item.confidence, reverse=True):
+        for candidate in sorted(regions, key=lambda item: (not item.recognition_missing, item.confidence), reverse=True):
             compact_candidate = "".join(candidate.source_text.split())
             duplicate = False
             for existing in retained:
@@ -704,6 +870,7 @@ class TranslationPipeline:
             source_segment_bboxes=segment_bboxes,
             confidence=confidence,
             orientation="vertical",
+            recognition_missing=any(region.recognition_missing for region in regions),
             detection_kind=(
                 "outlined"
                 if any(region.detection_kind == "outlined" for region in regions)

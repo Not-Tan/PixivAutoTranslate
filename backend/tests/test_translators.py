@@ -102,11 +102,9 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(bad=bad):
                 instance = translator()
                 with patch.object(instance, "_request", return_value=response(bad)):
-                    with self.assertRaisesRegex(
-                        RuntimeError,
-                        "incomplete|untranslated|non-English",
-                    ):
-                        await instance.translate(["\u5371\u967a\u306a\u68ee"])
+                    output = await instance.translate(["\u5371\u967a\u306a\u68ee"])
+                    self.assertEqual(output.texts, [""])
+                    self.assertIn("invalid English", output.errors[0])
 
     async def test_wrong_batch_marker_recovers_with_isolated_plain_output(self) -> None:
         instance = translator()
@@ -124,6 +122,26 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output.texts, ["The forest."])
         self.assertEqual(output.timings.repair_count, 2)
         self.assertEqual(request.call_count, 3)
+
+    async def test_failed_region_keeps_its_successful_neighbor(self) -> None:
+        instance = translator()
+        with patch.object(instance, "_request", side_effect=[
+            response("[0] The forest is dangerous.\n[1] エミリア"),
+            response("[1] エミリア"), response("[1] エミリア"),
+        ]):
+            output = await instance.translate([FOREST, EMILIA])
+        self.assertEqual(output.texts, ["The forest is dangerous.", ""])
+        self.assertEqual(set(output.errors), {1})
+
+    async def test_repair_connection_failure_preserves_valid_regions(self) -> None:
+        instance = translator()
+        with patch.object(instance, "_request", side_effect=[
+            response("[0] The forest is dangerous."), RuntimeError("Ollama unavailable"),
+        ]) as request:
+            output = await instance.translate([FOREST, EMILIA])
+        self.assertEqual(output.texts, ["The forest is dangerous.", ""])
+        self.assertEqual(output.errors[1], "Ollama unavailable")
+        self.assertEqual(request.call_count, 2)
 
     async def test_single_region_plain_output_is_unambiguous(self) -> None:
         instance = translator()
@@ -199,8 +217,9 @@ class OllamaTranslatorTest(unittest.IsolatedAsyncioTestCase):
                 response("[1] Still the wrong marker."),
             ],
         ):
-            with self.assertRaisesRegex(RuntimeError, "isolated recovery"):
-                await instance.translate([FOREST])
+            output = await instance.translate([FOREST])
+            self.assertEqual(output.texts, [""])
+            self.assertIn(0, output.errors)
 
     async def test_fenced_markers_and_colons_are_accepted(self) -> None:
         instance = translator()

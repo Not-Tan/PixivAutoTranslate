@@ -776,6 +776,7 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         recognized = PaddleOcrExtractor.parse_recognition_payloads(
             [{"res": {"rec_text": "日本語", "rec_score": 0.9}}],
             detected,
+            (400, 400),
         )
 
         self.assertEqual(len(detected), 1)
@@ -794,6 +795,7 @@ class TranslationPipelineTest(unittest.IsolatedAsyncioTestCase):
         recognized = PaddleOcrExtractor.parse_recognition_payloads(
             [{"res": {"rec_text": "", "rec_score": 0.0}}],
             [detection],
+            (300, 500),
         )
 
         self.assertEqual(recognized[0].source_text, "?")

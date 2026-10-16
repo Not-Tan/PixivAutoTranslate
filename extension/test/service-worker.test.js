@@ -93,6 +93,21 @@ require("../service-worker.js");
   assert.equal(pastLastPage.ok, false);
   assert.equal(pastLastPage.status, 404);
 
+  const correction = await submit({
+    type: "PIXIV_AT_EDIT_REGION",
+    imageUrl: "https://i.pximg.net/img-original/example.png",
+    jobId: "a".repeat(32), regionId: "region-2", action: "source", text: "エミリア & Subaru?",
+  });
+  assert.equal(correction.ok, true);
+  assert.equal(submittedUrl.pathname, `/v1/jobs/${"a".repeat(32)}/regions/region-2`);
+  assert.equal(submittedUrl.searchParams.get("text"), "エミリア & Subaru?");
+  assert.equal(submittedUrl.searchParams.get("action"), "source");
+  const invalidReview = await submit({
+    type: "PIXIV_AT_EDIT_REGION", imageUrl: "https://i.pximg.net/img-original/example.png",
+    jobId: "../wrong", regionId: "region-2", action: "retry",
+  });
+  assert.equal(invalidReview.ok, false);
+
   const popup = fs.readFileSync(
     path.join(__dirname, "..", "popup.html"),
     "utf8"

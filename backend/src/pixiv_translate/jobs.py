@@ -31,6 +31,7 @@ class JobRecord:
     result: TranslationResult | None = None
     rendered_image: bytes | None = None
     error: str | None = None
+    content_hash: str | None = None
     last_seen: float = field(default_factory=monotonic)
 
 

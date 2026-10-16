@@ -13,7 +13,7 @@ from typing import Protocol
 from PIL import Image
 
 from .glossary import TranslationGlossary
-from .ocr import RecognizedRegion
+from .ocr import RecognizedRegion, is_recovery_candidate
 
 
 @dataclass(frozen=True)
@@ -114,6 +114,8 @@ class MangaOcrRefiner:
         return bool(self.verification_reasons(region))
 
     def verification_reasons(self, region: RecognizedRegion) -> tuple[str, ...]:
+        if region.recognition_missing:
+            return ("detected_without_text",) if is_recovery_candidate(region) else ()
         compact = "".join(
             character
             for character in region.source_text
@@ -219,7 +221,7 @@ class MangaOcrRefiner:
                     inference_ms += (perf_counter() - inference_started) * 1000
                     continue
                 inference_ms += (perf_counter() - inference_started) * 1000
-                if not self._should_accept_replacement(region, refined_text):
+                if not self._should_accept_replacement(region, refined_text, image.size):
                     fallback_blocks += 1
                     continue
 
@@ -230,6 +232,7 @@ class MangaOcrRefiner:
                         region.source_segments or (region.source_text,)
                     ),
                     recognition_provider="mangaocr",
+                    recognition_missing=False,
                 )
                 refined_blocks += 1
 
@@ -257,6 +260,7 @@ class MangaOcrRefiner:
         # dialogue before spending the single Manga OCR crop on a small noisy
         # digit or a partially readable block.
         return (
+            0.0 if region.recognition_missing else 1.0,
             0.0 if meaningful_count == 0 else 1.0,
             0.0 if near_glossary else 1.0,
             0.0 if latin_or_digit_count else 1.0,
@@ -320,11 +324,12 @@ class MangaOcrRefiner:
         self,
         region: RecognizedRegion,
         refined_text: str,
+        image_size: tuple[int, int] | None = None,
     ) -> bool:
         manga_japanese = "".join(self._JAPANESE_TEXT.findall(refined_text))
         compact_manga = "".join(refined_text.split())
         if (
-            len(manga_japanese) < self._MIN_JAPANESE_CHARACTERS
+            len(manga_japanese) < (1 if region.recognition_missing else self._MIN_JAPANESE_CHARACTERS)
             or len(manga_japanese) / max(1, len(compact_manga))
             < self._MIN_JAPANESE_DENSITY
             or region.bbox.width * region.bbox.height
@@ -335,6 +340,29 @@ class MangaOcrRefiner:
         paddle_japanese = "".join(
             self._JAPANESE_TEXT.findall(region.source_text)
         )
+        if region.recognition_missing:
+            if not is_recovery_candidate(region) or image_size is None:
+                return False
+            # No textual agreement is possible for a blank reading. Require
+            # strong detection, Japanese output and a geometry-bounded length.
+            # When a blank column joined a readable one, preserve that known
+            # text; do not reject a genuine recovery solely for being longer.
+            boxes = region.source_segment_bboxes or (region.bbox,)
+            slots = sum(
+                max(box.width * image_size[0], box.height * image_size[1])
+                / max(1, min(box.width * image_size[0], box.height * image_size[1]))
+                for box in boxes
+            )
+            if len(manga_japanese) > max(8, math.ceil(slots * 4)):
+                return False
+            if len(manga_japanese) / max(1, len(compact_manga)) < 0.75:
+                return False
+            if paddle_japanese:
+                matched = sum(block.size for block in SequenceMatcher(
+                    None, paddle_japanese, manga_japanese, autojunk=False
+                ).get_matching_blocks())
+                return matched / len(paddle_japanese) >= 0.90
+            return True
         if not paddle_japanese:
             # Manga OCR can turn texture, rain, or outlined sound effects into
             # plausible Japanese. Require a credible detector/recognizer score

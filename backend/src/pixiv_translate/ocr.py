@@ -30,6 +30,9 @@ class RecognizedRegion:
     source_segment_bboxes: tuple[BoundingBox, ...] = ()
     recognition_provider: RecognitionProvider = "paddleocr"
     detection_kind: DetectionKind = "paddle"
+    # A credible detector box with no readable Paddle text is retained for
+    # specialist recovery. Its confidence describes detection, not recognition.
+    recognition_missing: bool = False
 
 
 @dataclass(frozen=True)
@@ -236,7 +239,7 @@ class PaddleOcrExtractor:
                 self._json_payload(result) for result in recognition_results
             ]
             recognized = self.parse_recognition_payloads(
-                recognition_payloads, detected
+                recognition_payloads, detected, rgb_image.size
             )
         timings.recognition_ms = (perf_counter() - recognition_started) * 1000
         timings.total_ms = (perf_counter() - total_started) * 1000
@@ -560,7 +563,7 @@ class PaddleOcrExtractor:
         right = min(width, math.ceil((bbox.x + bbox.width) * width))
         bottom = min(height, math.ceil((bbox.y + bbox.height) * height))
         crop = image.crop((left, top, max(left + 1, right), max(top + 1, bottom)))
-        if bbox.height > bbox.width * 1.35:
+        if crop.height > crop.width * 1.35:
             crop = crop.transpose(Image.Transpose.ROTATE_90)
         return crop
 
@@ -614,20 +617,22 @@ class PaddleOcrExtractor:
         cls,
         payloads: list[Mapping],
         detected: list[DetectedRegion],
+        image_size: tuple[int, int],
     ) -> list[RecognizedRegion]:
         recognized: list[RecognizedRegion] = []
-        for payload, detection in zip(payloads, detected):
+        if len(payloads) != len(detected):
+            raise ValueError("PaddleOCR returned a different number of readings than detected crops; no text was attached.")
+        for payload, detection in zip(payloads, detected, strict=True):
             data = payload.get("res", payload)
-            clean_text = str(data.get("rec_text", "")).strip()
+            clean_text = str(data.get("rec_text") or "").strip()
             used_fallback = False
             if not clean_text:
                 clean_text = detection.fallback_text or ""
                 used_fallback = bool(clean_text)
-            if not clean_text:
-                continue
+            recognition_missing = not clean_text
             score = (
                 detection.confidence
-                if used_fallback
+                if used_fallback or recognition_missing
                 else float(data.get("rec_score", 0.5))
             )
             confidence = min(
@@ -639,9 +644,10 @@ class PaddleOcrExtractor:
                     bbox=detection.bbox,
                     source_text=clean_text,
                     confidence=confidence,
-                    orientation=cls._orientation(detection.bbox),
+                    orientation=cls._orientation(detection.bbox, image_size),
                     source_segment_bboxes=(detection.bbox,),
                     detection_kind=detection.kind,
+                    recognition_missing=recognition_missing,
                 )
             )
         return recognized
@@ -676,7 +682,7 @@ class PaddleOcrExtractor:
                         bbox=normalized,
                         source_text=clean_text,
                         confidence=min(1.0, max(0.0, confidence)),
-                        orientation=cls._orientation(normalized),
+                        orientation=cls._orientation(normalized, image_size),
                         source_segment_bboxes=(normalized,),
                     )
                 )
@@ -704,9 +710,20 @@ class PaddleOcrExtractor:
         )
 
     @staticmethod
-    def _orientation(box: BoundingBox) -> Orientation:
-        if box.height > box.width * 1.35:
+    def _orientation(box: BoundingBox, image_size: tuple[int, int]) -> Orientation:
+        width = box.width * image_size[0]
+        height = box.height * image_size[1]
+        if height > width * 1.35:
             return "vertical"
-        if box.width > box.height * 1.35:
+        if width > height * 1.35:
             return "horizontal"
         return "unknown"
+
+
+def is_recovery_candidate(region: RecognizedRegion) -> bool:
+    """Bound blank-box recovery so tiny specks/whole-page texture aren't read."""
+    return (
+        region.recognition_missing
+        and region.confidence >= 0.70
+        and 0.0005 <= region.bbox.width * region.bbox.height <= 0.25
+    )
