@@ -5,6 +5,7 @@ from .pipeline import TranslationPipeline
 from .refiners import MangaOcrRefiner
 from .rendering import RasterRenderer
 from .translators import MockTranslator, OllamaTranslator
+from .gemini import GeminiTranslator
 from .stage_cache import StageCache
 from pathlib import Path
 
@@ -41,6 +42,14 @@ def build_pipeline(settings: Settings) -> TranslationPipeline:
             base_url=settings.ollama_url,
             timeout_seconds=settings.ollama_timeout_seconds,
             keep_alive=settings.ollama_keep_alive,
+            glossary=glossary,
+        )
+    elif settings.translator_provider == "gemini":
+        translator = GeminiTranslator(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            timeout_seconds=settings.gemini_timeout_seconds,
+            min_request_interval_seconds=settings.gemini_min_request_interval_seconds,
             glossary=glossary,
         )
     else:
