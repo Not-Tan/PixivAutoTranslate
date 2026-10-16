@@ -4,11 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pixiv-autotranslate-backend"
-version = "0.5.1"
+version = "0.6.0"
 description = "Local OCR, translation, cleanup, and typesetting backend for Pixiv AutoTranslate"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115,<1",
+  "httpx>=0.27,<1",
   "pillow>=10,<13",
   "pydantic>=2.8,<3",
   "uvicorn[standard]>=0.30,<1"
