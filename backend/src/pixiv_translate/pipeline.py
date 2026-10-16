@@ -120,6 +120,11 @@ class TranslationPipeline:
                 region.translation_status = "failed" if region.translation_error or not region.translated_text else "translated"
                 result.diagnostics.translation_total_ms = output.timings.total_ms
                 result.diagnostics.translation_repair_count = output.timings.repair_count
+                result.translation_model = output.timings.model
+                result.diagnostics.translation_model = output.timings.model
+                result.diagnostics.translation_model_digest = output.timings.model_digest
+                result.diagnostics.translation_prompt_tokens = output.timings.prompt_tokens
+                result.diagnostics.translation_output_tokens = output.timings.output_tokens
             except (RuntimeError, OSError, ValueError) as exc:
                 region.translated_text = ""
                 region.translation_status = "failed"
@@ -153,7 +158,8 @@ class TranslationPipeline:
             except Exception as exc:
                 status[name] = f"failed: {exc}"
             else:
-                status[name] = "ready"
+                provider_status = getattr(provider, "prewarm_status", None)
+                status[name] = provider_status if isinstance(provider_status, str) else "ready"
         return status
 
     async def cache_identity(self) -> str:
@@ -312,7 +318,12 @@ class TranslationPipeline:
         )
         source_text = [region.source_text for region in ordered]
 
-        await on_progress(JobStage.TRANSLATING, "Translating with page context", 0.65, None)
+        translation_message = getattr(self.translator, "progress_message", None)
+        await on_progress(
+            JobStage.TRANSLATING,
+            translation_message if isinstance(translation_message, str) else "Translating with page context",
+            0.65, None,
+        )
         translation = await self.translator.translate(source_text)
         if len(translation.texts) != len(ordered):
             raise ValueError("Translator returned a different number of regions.")
