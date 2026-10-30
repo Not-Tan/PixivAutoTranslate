@@ -3,22 +3,26 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Literal
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi import FastAPI, HTTPException, Path as PathParameter, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
+from starlette.background import BackgroundTask
 
 from .cache import ResultCache
 from .config import Settings
 from .factory import build_pipeline
+from .exports import ExportLibrary, ExportUnavailable
 from .job_logging import configure_job_logger
 from .jobs import TERMINAL_STAGES, JobStore
-from .models import JobAccepted, JobSnapshot, JobStage, RegionEdit, TranslationResult
+from .models import CacheLookupRequest, JobAccepted, JobSnapshot, JobStage, RegionEdit, TranslationResult
 from .protocol import BACKEND_VERSION, CACHE_PIPELINE_REVISION, PROTOCOL_VERSION
 from .runner import JobAbandoned, JobPriority, RunOutcome, TranslationRunner
 
@@ -119,6 +123,63 @@ async def health() -> dict[str, object]:
     }
 
 
+def _check_export_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if not origin:
+        return  # Browser-managed downloads and direct local API clients.
+    if re.fullmatch(r"chrome-extension://[a-p]{32}", origin):
+        return
+    try:
+        parsed = urlparse(origin)
+        if parsed.scheme in {"http", "https"} and parsed.hostname in {"127.0.0.1", "localhost", "::1"}:
+            return
+    except ValueError:
+        pass
+    raise HTTPException(status_code=403, detail="Exports are available only to the extension or a local client.")
+
+
+@app.get("/v1/exports/{work_id}")
+def export_manifest(
+    request: Request,
+    work_id: str = PathParameter(pattern=r"^[1-9][0-9]{0,19}$"),
+    expected_pages: int | None = Query(default=None, ge=1, le=10000),
+) -> dict:
+    _check_export_origin(request)
+    return ExportLibrary(runner.result_cache).manifest(work_id, expected_pages)
+
+
+@app.get("/v1/exports/{work_id}/download")
+def download_export(
+    request: Request,
+    work_id: str = PathParameter(pattern=r"^[1-9][0-9]{0,19}$"),
+    page_index: int | None = Query(default=None, ge=0, le=9999),
+    expected_pages: int | None = Query(default=None, ge=1, le=10000),
+):
+    _check_export_origin(request)
+    try:
+        artifact, filename, media_type = ExportLibrary(runner.result_cache).prepare(work_id, page_index, expected_pages)
+    except ExportUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=507, detail="Not enough temporary storage or permission to prepare the export.") from exc
+    size = artifact.seek(0, 2)
+    artifact.seek(0)
+
+    def chunks():
+        try:
+            while block := artifact.read(1024 * 1024):
+                yield block
+        finally:
+            artifact.close()
+
+    return StreamingResponse(
+        chunks(), media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"',
+                 "Content-Length": str(size), "Cache-Control": "no-store"},
+        background=BackgroundTask(artifact.close),
+    )
+
+
 @app.post("/v1/jobs", response_model=JobAccepted, status_code=status.HTTP_202_ACCEPTED)
 async def create_job(
     request: Request,
@@ -133,7 +194,7 @@ async def create_job(
             status_code=409,
             detail=(
                 "Fast mode was removed in Pixiv AutoTranslate 0.4.1. Restart the "
-                "backend, reload extension 0.6.0, and fully refresh every Pixiv tab."
+                "backend, reload extension 0.7.1, and fully refresh every Pixiv tab."
             ),
         )
     content_type = request.headers.get("content-type", "")
@@ -178,6 +239,38 @@ async def create_job(
         rendered_url=f"/v1/jobs/{job.id}/rendered",
         cancel_url=f"/v1/jobs/{job.id}/cancel",
     )
+
+
+@app.post("/v1/jobs/cache")
+async def lookup_cached_job(lookup: CacheLookupRequest, request: Request) -> dict:
+    _check_export_origin(request)
+    started = time.perf_counter()
+    try:
+        # A cache optimization must not hold up a normal submission indefinitely.
+        outcome = await asyncio.wait_for(runner.lookup_source(
+            lookup.source_url, lookup.image_width, lookup.image_height,
+        ), timeout=2.0)
+    except (TimeoutError, OSError, RuntimeError) as exc:
+        _schedule_log({"event": "source_cache_lookup", "cache_status": "unavailable",
+                       "exception": str(exc) or type(exc).__name__})
+        return {"protocol_version": PROTOCOL_VERSION, "cache_hit": False, "job": None}
+    if outcome is None:
+        _schedule_log({"event": "source_cache_lookup", "cache_status": "miss",
+                       "lookup_ms": (time.perf_counter() - started) * 1000})
+        return {"protocol_version": PROTOCOL_VERSION, "cache_hit": False, "job": None}
+    job = store.create()
+    job.content_hash = outcome.content_hash
+    terminal = store.complete(job.id, outcome.result, outcome.rendered_image_bytes,
+                              "Cached translation ready; source download skipped")
+    _schedule_log({"event": "terminal", "job_id": job.id, "revision": terminal.sequence,
+                   "stage": terminal.stage.value, "cache_status": "hit", "outcome": "completed",
+                   "source_download_skipped": True,
+                   "rendered_image_available": outcome.result.rendered_image_available})
+    _track_task(asyncio.create_task(asyncio.to_thread(_write_diagnostics, job.id, outcome)))
+    accepted = JobAccepted(id=job.id, status_url=f"/v1/jobs/{job.id}",
+                           events_url=f"/v1/jobs/{job.id}/events", rendered_url=f"/v1/jobs/{job.id}/rendered",
+                           cancel_url=f"/v1/jobs/{job.id}/cancel")
+    return {"protocol_version": PROTOCOL_VERSION, "cache_hit": True, "job": accepted.model_dump(mode="json")}
 
 
 @app.get("/v1/jobs/{job_id}", response_model=JobSnapshot)

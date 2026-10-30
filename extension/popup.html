@@ -43,6 +43,16 @@
       <button id="translateVisible" class="secondary" type="button">Translate visible artwork</button>
       <button id="translateAll" type="button" disabled>Translate all pages</button>
       <output id="status" aria-live="polite"></output>
+      <section class="exports" aria-labelledby="exportTitle">
+        <h2 id="exportTitle">Save for your phone</h2>
+        <button id="downloadOriginals" class="secondary" type="button">Download original work</button>
+        <p>Downloads the untranslated original pages as individual image files.</p>
+        <button id="exportPage" class="secondary" type="button">Save current page (PNG)</button>
+        <button id="exportWork" class="secondary" type="button">Export saved pages (ZIP)</button>
+        <p>Saved PNGs only. Use Translate all pages first for a complete work. Files go to Downloads / Pixiv AutoTranslate.</p>
+        <p>Send the files with <a href="https://localsend.org/" target="_blank" rel="noopener noreferrer">LocalSend</a> on your PC and iPhone, connected to the same Wi-Fi.</p>
+        <output id="exportStatus" aria-live="polite"></output>
+      </section>
     </main>
     <script src="popup.js"></script>
   </body>

@@ -5,12 +5,14 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
 from .models import TranslationResult
+from .image_identity import ArtworkIdentity, artwork_identity
 
 
 # Pruning deletes only files named the way this cache writes them, so pointing
@@ -33,6 +35,17 @@ class CachePruneReport:
     freed_bytes: int = 0
     remaining_entries: int = 0
     remaining_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class _SourceEntry:
+    content_hash: str
+    variant: str
+    identity: ArtworkIdentity
+    width: int
+    height: int
+    saved_at: int
+    edited: bool
 
 
 @dataclass
@@ -65,6 +78,8 @@ class ResultCache:
         self._by_content: dict[tuple[str, str], CacheEntry] = {}
         self._by_url: dict[tuple[str, str], CacheEntry] = {}
         self._lock = threading.Lock()
+        # Metadata only; PNGs are read only after selecting a compatible entry.
+        self._source_index: dict[tuple[str, int, str], list[_SourceEntry]] | None = None
 
     @staticmethod
     def hash_content(image_bytes: bytes) -> str:
@@ -97,6 +112,7 @@ class ResultCache:
             result=result.model_copy(deep=True),
         )
         with self._lock:
+            self._source_index = None
             self._remember(entry, source_url)
             written = self._write_entry(entry)
             if written and self.max_bytes is not None:
@@ -113,6 +129,7 @@ class ResultCache:
         rejects them, because restoring a setting makes them readable again.
         """
         with self._lock:
+            self._source_index = None
             entries = self._scan()
             obsolete = [
                 stem
@@ -128,6 +145,75 @@ class ResultCache:
                 remaining_entries=len(entries),
                 remaining_bytes=sum(entry.size for entry in entries.values()),
             )
+
+    def get_by_source(
+        self, source_url: str, variant: str,
+        image_width: int | None = None, image_height: int | None = None,
+        *, require_rendered: bool = True,
+    ) -> CacheEntry | None:
+        requested = artwork_identity(source_url)
+        if requested is None:
+            return None
+        with self._lock:
+            if self._source_index is None:
+                self._source_index = self._build_source_index()
+            candidates = self._source_index.get(requested.key, [])
+            # Preserve deliberate corrections over unedited resolution variants.
+            for candidate in sorted(candidates, key=lambda item: (item.edited, item.saved_at), reverse=True):
+                if candidate.variant != variant:
+                    continue
+                # Transformed CDN images can be crops with the same aspect ratio.
+                # They are reusable only at their exact path, never as full pages.
+                if (requested.transform or candidate.identity.transform) and requested.path != candidate.identity.path:
+                    continue
+                if image_width and image_height and abs((image_width / image_height) / (candidate.width / candidate.height) - 1) > 0.02:
+                    continue
+                entry = self._read_entry(candidate.content_hash, candidate.variant)
+                if entry is None:
+                    continue
+                if artwork_identity(entry.source_url) != candidate.identity:
+                    continue
+                if image_width and image_height and abs((image_width / image_height) / (entry.result.image_width / entry.result.image_height) - 1) > 0.02:
+                    continue
+                png = entry.result._rendered_image_bytes
+                if require_rendered and (not entry.result.rendered_image_available or not png or not png.startswith(b"\x89PNG\r\n\x1a\n")):
+                    continue
+                self._mark_used(candidate.content_hash, candidate.variant)
+                return entry
+        return None
+
+    def _build_source_index(self) -> dict[tuple[str, int, str], list[_SourceEntry]]:
+        index: dict[tuple[str, int, str], list[_SourceEntry]] = {}
+        for path in self.directory.glob("*.json"):
+            if not _ENTRY_FILE.fullmatch(path.name) or path.is_symlink():
+                continue
+            try:
+                stat = path.stat()
+                if stat.st_size > 4 * 1024 * 1024:
+                    continue
+                record = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(record, dict) or record.get("namespace") != self.namespace or record.get("schema_version") != self.SCHEMA_VERSION:
+                    continue
+                identity = artwork_identity(record.get("source_url"))
+                content_hash, variant = record.get("content_hash"), record.get("variant")
+                if identity is None or not isinstance(content_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", content_hash) or not isinstance(variant, str):
+                    continue
+                if path.name != self._cache_path(content_hash, variant).name:
+                    continue
+                result = record.get("result")
+                if not isinstance(result, dict):
+                    continue
+                width, height = result.get("image_width"), result.get("image_height")
+                if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+                    continue
+                saved_at = record.get("saved_at_ns")
+                edited = type(result.get("edit_revision")) is int and result["edit_revision"] > 0
+                entry = _SourceEntry(content_hash, variant, identity, width, height,
+                                     saved_at if type(saved_at) is int else stat.st_mtime_ns, edited)
+                index.setdefault(identity.key, []).append(entry)
+            except (OSError, ValueError, TypeError):
+                continue
+        return index
 
     def _lookup(
         self,
@@ -176,11 +262,14 @@ class ResultCache:
 
     def _read_entry(self, content_hash: str, variant: str) -> CacheEntry | None:
         try:
+            if self._cache_path(content_hash, variant).is_symlink() or self._artifact_path(content_hash, variant).is_symlink():
+                return None
             payload = json.loads(
                 self._cache_path(content_hash, variant).read_text(encoding="utf-8")
             )
             if (
-                payload.get("schema_version") != self.SCHEMA_VERSION
+                not isinstance(payload, dict)
+                or payload.get("schema_version") != self.SCHEMA_VERSION
                 or payload.get("namespace") != self.namespace
                 or payload.get("content_hash") != content_hash
                 or payload.get("variant") != variant
@@ -214,6 +303,7 @@ class ResultCache:
             return False
         payload = {
             "schema_version": self.SCHEMA_VERSION,
+            "saved_at_ns": time.time_ns(),
             "namespace": self.namespace,
             "content_hash": entry.content_hash,
             "variant": entry.variant,

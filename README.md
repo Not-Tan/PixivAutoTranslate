@@ -7,6 +7,66 @@ The repository uses replaceable AI stages. It starts in a zero-download mock mod
 and includes opt-in PaddleOCR detection/recognition plus contextual translation
 through a local Ollama server or opt-in, text-only Gemini API translation.
 
+## Save translated or original images for your phone (0.7.2)
+
+Reload the unpacked extension at `chrome://extensions` and fully refresh open
+Pixiv tabs. Chrome's **downloads** permission is required. Protocol 3,
+translation settings, and existing cache keys are unchanged.
+
+Open the extension popup on a Pixiv artwork and use **Save for your phone**:
+
+- **Save current page (PNG)** saves the artwork page most visible in the reader.
+  It uses the page's actual image identity, not the URL's `#1` fragment.
+- **Download original work** downloads Pixiv's untranslated original page images
+  as individual files in `Downloads/Pixiv AutoTranslate`, named with the work
+  ID, page number, and `original` suffix. It reads the work's Pixiv page list
+  and sends the image URLs directly to Chrome's
+  download manager; the originals are not sent to the translation backend.
+- **Export saved pages (ZIP)** exports the current work's cached PNGs in reading
+  order, including completed translate-ahead/all-pages results and pages saved
+  before a backend restart. It does **not** translate missing pages. Use
+  **Translate all pages** first if you want to prepare a complete work.
+
+Downloads go into `Downloads/Pixiv AutoTranslate` (under your configured Chrome
+download folder). Chrome may ask where to save if your browser is configured to
+do so. Press **Ctrl+J** to check completion and open the containing folder.
+Repeated exports get unique filenames instead of overwriting existing files.
+Examples: `pixiv-137104895-p001-translated.png` and
+`pixiv-137104895-translated.zip`. Page numbers in filenames start at 1.
+
+The ZIP includes a `README.txt` identifying missing pages and pages with failed
+translation regions; unknown page counts are explicitly marked as potentially
+incomplete. Only the current backend configuration's saved raster output is
+included. DOM-only overlays, obsolete cache revisions, and missing/corrupt PNGs
+cannot be exported. If several saved variants exist for a page, the latest saved
+render is used, including manual corrections. Exports do not run OCR, load
+Ollama, or call Gemini. The PNG bytes are copied unchanged, preserving quality.
+
+Exports are independent copies: cache cleanup or unloading Ollama cannot erase
+downloaded files. ZIP construction uses temporary disk storage and a small copy
+buffer, not a whole-work RAM allocation. An export is limited to 1000 pages or
+512 MiB of PNGs; save individual pages for larger works. If a cache entry changes
+or is evicted while preparing an export, retry; failed archives are discarded.
+
+### Send to iPhone using LocalSend
+
+1. Install [LocalSend](https://localsend.org/) on Windows and your iPhone.
+2. Connect both devices to the same trusted local Wi-Fi and open LocalSend on both.
+   Allow local-network access on iPhone and private-network firewall access on
+   Windows if prompted.
+3. In Windows LocalSend, choose **Send**, select your exported PNG or ZIP, and
+   select your iPhone. Accept the transfer on your iPhone.
+4. Open the received PNGs, or extract the ZIP in the iPhone's Files app.
+
+LocalSend performs the local transfer; the extension does not install it, send
+files automatically, upload artwork to a cloud service, or expose the backend
+to your Wi-Fi network. The PC and Ollama are not needed to view received files.
+
+Export API: `GET /v1/exports/{work_id}` lists saved pages;
+`GET /v1/exports/{work_id}/download?page_index=0` downloads one PNG (zero-based),
+and the same download URL without `page_index` downloads the ZIP. Optional
+`expected_pages=N` adds completeness information; it does not request translation.
+
 ## Try Gemini API translation (0.6.0)
 
 Gemini is optional. The existing Ollama configuration keeps working until you
@@ -493,7 +553,22 @@ Windows Task Scheduler; otherwise restart the backend terminal command.
   closed tab). A page that is already processing always finishes into the
   cache.
 - Completed results and their rendered PNGs are cached together under
-  `.cache/results` by SHA-256 content hash, with image-URL aliases in memory.
+  `.cache/results` by SHA-256 content hash. In 0.7.1, the extension first sends
+  the displayed image URL and dimensions to `POST /v1/jobs/cache`, before
+  fetching Pixiv page metadata or downloading the original/preview image.
+  The backend rebuilds a small source index from existing cache files after a
+  restart. A matching saved result becomes an immediately completed job with
+  its PNG: no source download, OCR, model inference, or rendering is needed.
+  Full-page preview/original sizes can share a result when artwork ID, page,
+  image revision, aspect ratio, and translation settings match. Transformed
+  or cropped CDN paths require an exact path match; uncertain images use the
+  existing download-and-content-hash route. Manual corrections are preferred
+  over unedited variants, and retain their exact original source for further edits.
+  Lookup is bounded to two seconds on the backend and three seconds in the
+  extension. A miss or unavailable lookup falls back to normal submission.
+  Model digest checks use metadata only and do not load Ollama. The one-minute
+  idle-unload policy is unchanged. Cache-hit timings describe this retrieval,
+  not historical OCR/translation time from the original job.
   The disk namespace includes the OCR and translation configuration so changing
   providers, models, or the capture algorithm does not reuse an incompatible
   result. At startup the backend deletes entries no version can read again:
@@ -503,6 +578,10 @@ Windows Task Scheduler; otherwise restart the backend terminal command.
 - The disk cache is capped at `PIXIV_AT_RESULT_CACHE_MAX_MB` (1024 by default;
   `0` removes the limit). Startup and every newly cached page delete the least
   recently used pages first until the cache fits.
+
+Restart the backend, reload extension 0.7.2, and fully refresh open Pixiv tabs
+to enable cache-first submission. Existing cache keys and protocol 3 are
+unchanged; do not delete the cache.
 
 Submitting the same artwork again restores its PNG directly without repeating
 OCR, translation, cleanup, or typesetting. Restart the backend after changing

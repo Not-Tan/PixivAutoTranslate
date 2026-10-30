@@ -9,7 +9,8 @@ from enum import IntEnum
 from time import perf_counter
 
 from .cache import ResultCache
-from .models import JobStage, TranslationResult, RegionEdit
+from .models import JobStage, TranslationResult, RegionEdit, PerformanceDiagnostics
+from .image_identity import artwork_identity
 from .pipeline import ProgressCallback, TranslationPipeline
 
 
@@ -64,6 +65,39 @@ class TranslationRunner:
 
     def is_processing(self, ticket: object) -> bool:
         return self._processing is not None and self._processing == ticket
+
+    async def lookup_source(self, source_url: str, image_width: int | None = None, image_height: int | None = None) -> RunOutcome | None:
+        if artwork_identity(source_url) is None:
+            return None
+        started = perf_counter()
+        # Metadata only: resolving the installed model digest never runs inference.
+        variant = await self.pipeline.cache_identity()
+        entry = await asyncio.to_thread(
+            self.result_cache.get_by_source, source_url, variant, image_width, image_height,
+            require_rendered=getattr(self.pipeline, "renderer", None) is not None,
+        )
+        if entry is None:
+            return None
+        result = entry.result
+        self._cache_diagnostics(result, (perf_counter() - started) * 1000, 0)
+        result.diagnostics.backend_pipeline_ms = (perf_counter() - started) * 1000
+        # Keep the cached source URL/hash so corrections fetch the exact source
+        # used for the saved OCR boxes, even when the viewer shows another size.
+        result.source_url = entry.source_url
+        return RunOutcome(result, True, entry.content_hash, result._rendered_image_bytes)
+
+    @staticmethod
+    def _cache_diagnostics(result: TranslationResult, lookup_ms: float, download_ms: float | None) -> None:
+        previous = result.diagnostics
+        result.diagnostics = PerformanceDiagnostics(
+            cache_hit=True, ocr_cache_hit=True, translation_cache_hit=True,
+            cache_lookup_ms=lookup_ms, image_download_ms=download_ms,
+            ocr_total_ms=0, manga_ocr_total_ms=0, translation_total_ms=0,
+            ollama_model_load_ms=0, raster_total_ms=0,
+            translation_model=result.translation_model,
+            translation_model_digest=previous.translation_model_digest,
+            rendered_image_bytes=len(result._rendered_image_bytes or b""),
+        )
 
     async def process(
         self,
@@ -233,13 +267,7 @@ class TranslationRunner:
             {"cache_hit": True, "content_hash": content_hash},
         )
         cached.source_url = source_url
-        cached.diagnostics = cached.diagnostics.model_copy(
-            update={
-                "cache_hit": True,
-                "cache_lookup_ms": cache_lookup_ms,
-                "image_download_ms": image_download_ms,
-            }
-        )
+        self._cache_diagnostics(cached, cache_lookup_ms, image_download_ms)
         if needs_render:
             await on_progress(
                 JobStage.INPAINTING,
@@ -248,9 +276,7 @@ class TranslationRunner:
                 {"cache_hit": True, "mode": "raster"},
             )
             rendered_image = await self.pipeline.render_cached(image_bytes, cached)
-        cached.diagnostics.backend_pipeline_ms = (
-            cache_lookup_ms + (cached.diagnostics.raster_total_ms or 0)
-        )
+        cached.diagnostics.backend_pipeline_ms = (perf_counter() - cache_started) * 1000
         return RunOutcome(
             cached,
             True,

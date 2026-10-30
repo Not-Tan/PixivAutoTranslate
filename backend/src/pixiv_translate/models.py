@@ -159,6 +159,18 @@ class JobEvent(BaseModel):
     payload: dict[str, Any] | None = None
 
 
+class CacheLookupRequest(BaseModel):
+    source_url: str = Field(min_length=1, max_length=4096)
+    image_width: int | None = Field(default=None, gt=0, le=100000)
+    image_height: int | None = Field(default=None, gt=0, le=100000)
+
+    @model_validator(mode="after")
+    def paired_dimensions(self) -> CacheLookupRequest:
+        if (self.image_width is None) != (self.image_height is None):
+            raise ValueError("Both image dimensions must be supplied together.")
+        return self
+
+
 class JobAccepted(BaseModel):
     protocol_version: Literal[3] = PROTOCOL_VERSION
     id: str

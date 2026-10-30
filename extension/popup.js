@@ -13,6 +13,10 @@ const fields = {
 };
 const translateAll = document.querySelector("#translateAll");
 const status = document.querySelector("#status");
+const exportPage = document.querySelector("#exportPage");
+const exportWork = document.querySelector("#exportWork");
+const downloadOriginals = document.querySelector("#downloadOriginals");
+const exportStatus = document.querySelector("#exportStatus");
 const BATCH_REASONS = {
   "no-tab": "Open a Pixiv artwork page first.",
   stale: "Reload this extension at chrome://extensions, then refresh this tab.",
@@ -148,6 +152,49 @@ translateAll.addEventListener("click", async () => {
 
 void refreshBatch();
 setInterval(() => void refreshBatch(), 1_000);
+
+async function exportSaved(kind) {
+  exportPage.disabled = exportWork.disabled = true;
+  exportStatus.textContent = "Finding saved translations…";
+  try {
+    const context = await sendToTab({ type: "PIXIV_AT_EXPORT_CONTEXT" });
+    if (context.unreachable) throw new Error(BATCH_REASONS[context.unreachable]);
+    if (!context.ok) throw new Error(context.error || "Refresh this Pixiv tab and try again.");
+    if (kind === "page" && context.pageIndex === null) throw new Error("Scroll to the artwork page you want to save, then try again.");
+    const reply = await chrome.runtime.sendMessage({ type: "PIXIV_AT_EXPORT", kind,
+      workId: context.workId, pageIndex: context.pageIndex, expectedPages: context.expectedPages });
+    if (!reply) throw new Error("Reload the updated extension and refresh this Pixiv tab.");
+    if (!reply.ok) throw new Error(reply.error || "Export failed. Check that the backend is running.");
+    exportStatus.textContent = `Download started: ${reply.filename}. ${reply.warning || ""} Check Chrome Downloads (Ctrl+J), then send the file with LocalSend.`;
+  } catch (error) {
+    exportStatus.textContent = error.message || "Reload this extension and refresh the Pixiv tab, then retry.";
+  } finally {
+    exportPage.disabled = exportWork.disabled = false;
+  }
+}
+
+async function downloadOriginalWork() {
+  downloadOriginals.disabled = true;
+  exportStatus.textContent = "Finding original pages…";
+  try {
+    const context = await sendToTab({ type: "PIXIV_AT_EXPORT_CONTEXT" });
+    if (context.unreachable) throw new Error(BATCH_REASONS[context.unreachable]);
+    if (!context.ok) throw new Error(context.error || "Refresh this Pixiv tab and try again.");
+    const reply = await chrome.runtime.sendMessage({ type: "PIXIV_AT_DOWNLOAD_ORIGINAL_WORK",
+      workId: context.workId, expectedPages: context.expectedPages });
+    if (!reply) throw new Error("Reload the updated extension and refresh this Pixiv tab.");
+    if (!reply.ok) throw new Error(reply.error || "Could not start the original image downloads.");
+    exportStatus.textContent = `Started ${reply.downloadCount} original image download(s) from Pixiv. Find them in Downloads / original-${reply.workId}.`;
+  } catch (error) {
+    exportStatus.textContent = error.message || "Refresh the Pixiv tab, then retry.";
+  } finally {
+    downloadOriginals.disabled = false;
+  }
+}
+
+exportPage.addEventListener("click", () => void exportSaved("page"));
+exportWork.addEventListener("click", () => void exportSaved("work"));
+downloadOriginals?.addEventListener("click", () => void downloadOriginalWork());
 
 void chrome.storage.local.get(DEFAULT_SETTINGS).then((saved) => {
   fields.backendUrl.value = saved.backendUrl;

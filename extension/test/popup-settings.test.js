@@ -28,6 +28,9 @@ const fields = {
   "#version": new FakeField(),
   "#translateVisible": new FakeField(),
   "#translateAll": new FakeField(),
+  "#exportPage": new FakeField(),
+  "#exportWork": new FakeField(),
+  "#exportStatus": new FakeField(),
 };
 
 global.document = {
@@ -57,9 +60,13 @@ let batchReply = { ok: true, state: idleBatch, work: { ok: false, reason: "no-im
 let startReply = { ok: true, started: true, total: 24 };
 let persisted = null;
 let removed = null;
+let exported = [];
+let exportContext = { ok: true, workId: "137104895", pageIndex: 2, expectedPages: 24 };
+let exportReply = { ok: true, filename: "pixiv-137104895-translated.zip", warning: "2 page(s) missing." };
 global.chrome = {
   runtime: {
     getManifest: () => ({ version: "0.4.1" }),
+    sendMessage: async (message) => { exported.push(message); return exportReply; },
   },
   tabs: {
     query: async () => tabs,
@@ -67,6 +74,7 @@ global.chrome = {
       sent.push(message);
       if (message.type === "PIXIV_AT_BATCH_STATUS") return batchReply;
       if (message.type === "PIXIV_AT_BATCH_START") return startReply;
+      if (message.type === "PIXIV_AT_EXPORT_CONTEXT") return exportContext;
       return { ok: true };
     },
   },
@@ -200,6 +208,28 @@ const settle = async (turns = 12) => {
   await settle();
   assert.equal(fields["#status"].textContent, "This work has a single page.");
   assert.equal(fields["#translateAll"].disabled, true);
+
+  fields["#exportPage"].dispatch("click");
+  await settle();
+  assert.deepEqual(exported[0], { type: "PIXIV_AT_EXPORT", kind: "page", workId: "137104895", pageIndex: 2, expectedPages: 24 });
+  assert.match(fields["#exportStatus"].textContent, /Download started.*missing.*LocalSend/);
+  assert.equal(fields["#exportPage"].disabled, false);
+  fields["#exportWork"].dispatch("click");
+  await settle();
+  assert.equal(exported[1].kind, "work");
+  exportContext = { ...exportContext, pageIndex: null };
+  fields["#exportPage"].dispatch("click");
+  await settle();
+  assert.match(fields["#exportStatus"].textContent, /Scroll to the artwork/);
+  assert.equal(exported.length, 2);
+  exportReply = { ok: false, error: "No saved PNG is available." };
+  fields["#exportWork"].dispatch("click");
+  await settle();
+  assert.equal(fields["#exportStatus"].textContent, "No saved PNG is available.");
+  tabs = [];
+  fields["#exportWork"].dispatch("click");
+  await settle();
+  assert.match(fields["#exportStatus"].textContent, /Open a Pixiv/);
 
   console.log(
     "popup-settings: single-mode, prefetch, version, and batch button cases passed"

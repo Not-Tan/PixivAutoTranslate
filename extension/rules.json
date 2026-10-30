@@ -14,7 +14,7 @@
     },
     "condition": {
       "requestDomains": ["i.pximg.net"],
-      "resourceTypes": ["xmlhttprequest", "image"]
+      "resourceTypes": ["xmlhttprequest", "image", "other"]
     }
   }
 ]

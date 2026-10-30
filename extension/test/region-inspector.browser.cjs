@@ -12,7 +12,7 @@ const path = require("node:path");
     await page.route("**/*", (route) => {
       if (route.request().url().includes("i.pximg.net")) return route.fulfill({ contentType: "image/svg+xml", body:
         '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="720"><rect width="480" height="720" fill="#cadbc9"/><rect x="40" y="40" width="160" height="240" fill="white"/><text x="55" y="80" font-size="22">森は危険</text><text x="330" y="500" font-size="22">エミリア</text></svg>' });
-      return route.fulfill({ contentType: "text/html", body: '<html><body style="margin:28px"><img src="https://i.pximg.net/fixture.png" width="480" height="720"></body></html>' });
+      return route.fulfill({ contentType: "text/html", body: '<html><head><meta id="meta-preload-data" content=\'{"illust":{"1":{"pageCount":1}}}\'></head><body style="margin:28px"><img src="https://i.pximg.net/img-master/img/2026/01/01/00/00/00/1_p0_master1200.jpg" width="480" height="720"></body></html>' });
     });
     await page.addInitScript(() => {
       // Open shadow roots only in the test to allow semantic assertions.
@@ -38,10 +38,12 @@ const path = require("node:path");
         : { ok: true, json: async () => ({ protocol_version: 3, stage: "completed", revision: 9, result: structuredClone(window.fixture) }) };
     });
     await page.goto("https://www.pixiv.net/en/artworks/1");
-    for (const name of ["text-fit", "raster-loader", "job-watcher", "image-visibility", "prefetch", "page-count", "batch", "region-inspector", "content-script"]) {
+    for (const name of ["text-fit", "raster-loader", "job-watcher", "image-visibility", "prefetch", "page-count", "export-context", "batch", "region-inspector", "content-script"]) {
       await page.addScriptTag({ path: path.join(__dirname, "..", `${name}.js`) });
     }
     await page.evaluate(() => window.receive({ type: "PIXIV_AT_TRANSLATE_VISIBLE" }, {}, () => {}));
+    const exportContext = await page.evaluate(() => new Promise((resolve) => window.receive({ type: "PIXIV_AT_EXPORT_CONTEXT" }, {}, resolve)));
+    assert.deepEqual(exportContext, { ok: true, workId: "1", pageIndex: 0, expectedPages: 1 });
     await page.getByRole("button", { name: "Inspect text", exact: true }).click();
     await page.getByLabel("Text region", { exact: true }).selectOption("region-2");
     assert.equal(await page.getByLabel("Recognized Japanese", { exact: true }).inputValue(), "エミリア");

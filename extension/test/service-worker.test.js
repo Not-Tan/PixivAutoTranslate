@@ -36,6 +36,7 @@ global.chrome = {
 
 global.fetch = async (url) => {
   const value = String(url);
+  if (value.endsWith("/v1/jobs/cache")) return { ok: true, json: async () => ({ protocol_version: 3, cache_hit: false }) };
   if (value.includes("_p99_")) return { ok: false, status: 404 };
   if (value.startsWith("https://i.pximg.net/")) {
     return {

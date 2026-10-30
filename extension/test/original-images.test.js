@@ -26,6 +26,7 @@ function harness(handler) {
     fetch: async (url, options) => {
       url = String(url);
       calls.push(url);
+      if (url.endsWith("/v1/jobs/cache")) return { ok: true, json: async () => ({ protocol_version: 3, cache_hit: false }) };
       if (url.startsWith("http://127.0.0.1")) {
         posts.push({ url: new URL(url), body: await options.body.text() });
         return { ok: true, json: async () => ({ id: "a".repeat(32), protocol_version: 3 }) };

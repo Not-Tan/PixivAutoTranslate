@@ -30,3 +30,9 @@ button[data-running="true"] { background: #b42318; }
 button[data-running="true"]:hover { background: #912018; }
 button:disabled, button:disabled:hover { background: #dde4ed; color: #8b97a8; box-shadow: none; cursor: default; }
 output { display: block; min-height: 17px; margin-top: 9px; color: #526174; font-size: 11px; text-align: center; }
+#status:empty { display: none; }
+.exports { margin-top: 13px; padding-top: 12px; border-top: 1px solid #dde4ed; }
+.exports h2 { font-size: 13px; margin: 0; }
+.exports p { margin-top: 8px; font-size: 11px; line-height: 1.4; }
+.exports a { color: #0f75bd; }
+#exportStatus { text-align: left; }

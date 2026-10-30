@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Pixiv AutoTranslate",
-  "version": "0.6.0",
+  "version": "0.7.2",
   "description": "Cleans and typesets Pixiv artwork through a local backend with optional Gemini text translation.",
   "permissions": [
     "activeTab",
     "storage",
+    "downloads",
     "declarativeNetRequest"
   ],
   "host_permissions": [
@@ -32,6 +33,7 @@
         "image-visibility.js",
         "prefetch.js",
         "page-count.js",
+        "export-context.js",
         "batch.js",
         "region-inspector.js",
         "content-script.js"

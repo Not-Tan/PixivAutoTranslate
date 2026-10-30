@@ -455,7 +455,7 @@ async function translateImage(image, force = false) {
   controllers.set(image, overlay);
   overlay.status.classList.remove("hidden");
   overlay.status.className = "status";
-  overlay.status.textContent = "Fetching source image...";
+  overlay.status.textContent = "Checking saved translation; fetching source only if needed...";
   const jobToken = overlay.beginJob();
   overlay.submittingToken = jobToken;
 
@@ -664,6 +664,19 @@ async function batchStatus() {
   };
 }
 
+async function exportContext() {
+  const workId = globalThis.PixivAutoTranslatePrefetch.workIdFromRoute();
+  if (!workId) return { ok: false, error: "Open a Pixiv artwork page first." };
+  const pageIndex = globalThis.PixivAutoTranslateExport.currentPage(
+    workId,
+    exposedArtwork().map((image) => ({ url: image.currentSrc || image.src, rect: image.getBoundingClientRect() })),
+    { width: innerWidth, height: innerHeight }
+  );
+  let expectedPages = null;
+  try { expectedPages = await globalThis.PixivAutoTranslatePages.resolvePageCount(workId); } catch (_) {}
+  return { ok: true, workId, pageIndex, expectedPages };
+}
+
 function prefetchUpcomingPages() {
   // A run covers every page of the work, so the lookahead has nothing to add.
   if (batch.isActive()) {
@@ -733,6 +746,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ ok: true });
   } else if (message?.type === "PIXIV_AT_BATCH_STATUS") {
     void batchStatus().then(sendResponse);
+    return true;
+  } else if (message?.type === "PIXIV_AT_EXPORT_CONTEXT") {
+    void exportContext().then(sendResponse).catch(() => sendResponse({ ok: false, error: "Refresh this Pixiv tab and try exporting again." }));
     return true;
   }
 });
