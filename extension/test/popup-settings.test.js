@@ -30,6 +30,7 @@ const fields = {
   "#translateAll": new FakeField(),
   "#exportPage": new FakeField(),
   "#exportWork": new FakeField(),
+  "#downloadOriginals": new FakeField(),
   "#exportStatus": new FakeField(),
 };
 
@@ -61,12 +62,16 @@ let startReply = { ok: true, started: true, total: 24 };
 let persisted = null;
 let removed = null;
 let exported = [];
+let originalDownloads = [];
 let exportContext = { ok: true, workId: "137104895", pageIndex: 2, expectedPages: 24 };
 let exportReply = { ok: true, filename: "pixiv-137104895-translated.zip", warning: "2 page(s) missing." };
 global.chrome = {
   runtime: {
     getManifest: () => ({ version: "0.4.1" }),
-    sendMessage: async (message) => { exported.push(message); return exportReply; },
+    sendMessage: async (message) => {
+      exported.push(message);
+      return exportReply;
+    },
   },
   tabs: {
     query: async () => tabs,
@@ -95,6 +100,13 @@ global.chrome = {
         removed = key;
       },
     },
+  },
+};
+global.PixivAutoTranslateOriginalDownloads = {
+  downloadWork: async (request) => {
+    originalDownloads.push(request);
+    request.onProgress("Downloading original page 1 of 24…");
+    return { downloadCount: request.originalUrls.length, workId: request.workId };
   },
 };
 
@@ -230,6 +242,17 @@ const settle = async (turns = 12) => {
   fields["#exportWork"].dispatch("click");
   await settle();
   assert.match(fields["#exportStatus"].textContent, /Open a Pixiv/);
+
+  tabs = [{ id: 7, url: "https://www.pixiv.net/en/artworks/137104895" }];
+  exportContext = { ok: true, workId: "137104895", pageIndex: 2, expectedPages: 24,
+    originalUrls: Array.from({ length: 24 }, (_, page) => `https://i.pximg.net/img-original/img/2026/01/01/00/00/00/137104895_p${page}.jpg`) };
+  fields["#downloadOriginals"].dispatch("click");
+  await settle();
+  assert.equal(originalDownloads.length, 1);
+  assert.equal(originalDownloads[0].workId, "137104895");
+  assert.equal(originalDownloads[0].expectedPages, 24);
+  assert.deepEqual(originalDownloads[0].originalUrls, exportContext.originalUrls);
+  assert.match(fields["#exportStatus"].textContent, /Downloaded 24 original image/);
 
   console.log(
     "popup-settings: single-mode, prefetch, version, and batch button cases passed"

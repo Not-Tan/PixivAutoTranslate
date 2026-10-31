@@ -672,9 +672,12 @@ async function exportContext() {
     exposedArtwork().map((image) => ({ url: image.currentSrc || image.src, rect: image.getBoundingClientRect() })),
     { width: innerWidth, height: innerHeight }
   );
-  let expectedPages = null;
-  try { expectedPages = await globalThis.PixivAutoTranslatePages.resolvePageCount(workId); } catch (_) {}
-  return { ok: true, workId, pageIndex, expectedPages };
+  const preloadCount = globalThis.PixivAutoTranslatePages.pageCountFromPreload(workId);
+  let pages = null;
+  try { pages = await globalThis.PixivAutoTranslatePages.fetchArtworkPagesFromApi(workId); } catch (_) {}
+  const expectedPages = pages?.length || preloadCount || null;
+  const originalUrls = pages?.map((page) => page?.urls?.original || null) || null;
+  return { ok: true, workId, pageIndex, expectedPages, originalUrls };
 }
 
 function prefetchUpcomingPages() {

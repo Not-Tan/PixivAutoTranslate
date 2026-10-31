@@ -7,7 +7,7 @@ The repository uses replaceable AI stages. It starts in a zero-download mock mod
 and includes opt-in PaddleOCR detection/recognition plus contextual translation
 through a local Ollama server or opt-in, text-only Gemini API translation.
 
-## Save translated or original images for your phone (0.7.2)
+## Save translated or original images for your phone (0.7.3)
 
 Reload the unpacked extension at `chrome://extensions` and fully refresh open
 Pixiv tabs. Chrome's **downloads** permission is required. Protocol 3,
@@ -18,19 +18,20 @@ Open the extension popup on a Pixiv artwork and use **Save for your phone**:
 - **Save current page (PNG)** saves the artwork page most visible in the reader.
   It uses the page's actual image identity, not the URL's `#1` fragment.
 - **Download original work** downloads Pixiv's untranslated original page images
-  as individual files in `Downloads/Pixiv AutoTranslate`, named with the work
-  ID, page number, and `original` suffix. It reads the work's Pixiv page list
-  and sends the image URLs directly to Chrome's
-  download manager; the originals are not sent to the translation backend.
+  as individual files directly in `Downloads`, named with the work ID, page
+  number, and `original` suffix. It reads the work's Pixiv page list, fetches
+  and validates each original from Pixiv, then saves it through Chrome. The
+  images are not sent to the translation backend.
 - **Export saved pages (ZIP)** exports the current work's cached PNGs in reading
   order, including completed translate-ahead/all-pages results and pages saved
   before a backend restart. It does **not** translate missing pages. Use
   **Translate all pages** first if you want to prepare a complete work.
 
-Downloads go into `Downloads/Pixiv AutoTranslate` (under your configured Chrome
-download folder). Chrome may ask where to save if your browser is configured to
-do so. Press **Ctrl+J** to check completion and open the containing folder.
-Repeated exports get unique filenames instead of overwriting existing files.
+Translated page and ZIP exports go into `Downloads/Pixiv AutoTranslate`; original
+pages go directly in `Downloads` (under your configured Chrome download folder).
+Chrome may ask where to save if your browser is configured to do so. Press
+**Ctrl+J** to check completion and open the containing folder. Repeated exports
+get unique filenames instead of overwriting existing files.
 Examples: `pixiv-137104895-p001-translated.png` and
 `pixiv-137104895-translated.zip`. Page numbers in filenames start at 1.
 
@@ -579,7 +580,7 @@ Windows Task Scheduler; otherwise restart the backend terminal command.
   `0` removes the limit). Startup and every newly cached page delete the least
   recently used pages first until the cache fits.
 
-Restart the backend, reload extension 0.7.2, and fully refresh open Pixiv tabs
+Restart the backend, reload extension 0.7.3, and fully refresh open Pixiv tabs
 to enable cache-first submission. Existing cache keys and protocol 3 are
 unchanged; do not delete the cache.
 

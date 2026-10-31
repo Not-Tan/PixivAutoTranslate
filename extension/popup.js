@@ -180,11 +180,13 @@ async function downloadOriginalWork() {
     const context = await sendToTab({ type: "PIXIV_AT_EXPORT_CONTEXT" });
     if (context.unreachable) throw new Error(BATCH_REASONS[context.unreachable]);
     if (!context.ok) throw new Error(context.error || "Refresh this Pixiv tab and try again.");
-    const reply = await chrome.runtime.sendMessage({ type: "PIXIV_AT_DOWNLOAD_ORIGINAL_WORK",
-      workId: context.workId, expectedPages: context.expectedPages });
-    if (!reply) throw new Error("Reload the updated extension and refresh this Pixiv tab.");
-    if (!reply.ok) throw new Error(reply.error || "Could not start the original image downloads.");
-    exportStatus.textContent = `Started ${reply.downloadCount} original image download(s) from Pixiv. Find them in Downloads / original-${reply.workId}.`;
+    const result = await globalThis.PixivAutoTranslateOriginalDownloads.downloadWork({
+      workId: context.workId,
+      expectedPages: context.expectedPages,
+      originalUrls: context.originalUrls,
+      onProgress: (message) => { exportStatus.textContent = message; },
+    });
+    exportStatus.textContent = `Downloaded ${result.downloadCount} original image(s). Check Chrome Downloads (Ctrl+J).`;
   } catch (error) {
     exportStatus.textContent = error.message || "Refresh the Pixiv tab, then retry.";
   } finally {

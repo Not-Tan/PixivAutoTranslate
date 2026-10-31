@@ -33,9 +33,11 @@ const path = require("node:path");
         }
         return { ok: true, job: { id: "a".repeat(32), status_url: "/v1/jobs/fixture", rendered_url: "/v1/jobs/fixture/rendered", protocol_version: 3 } };
       } }, storage: { local: { get: async (defaults) => ({ ...defaults, autoTranslate: false, prefetchPages: 0 }) } } };
-      window.fetch = async (url) => String(url).endsWith("/rendered")
-        ? { ok: true, blob: async () => new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="480" height="720"><rect width="480" height="720" fill="#cadbc9"/><text x="35" y="75">Translated raster fixture</text></svg>'], { type: "image/svg+xml" }) }
-        : { ok: true, json: async () => ({ protocol_version: 3, stage: "completed", revision: 9, result: structuredClone(window.fixture) }) };
+      window.fetch = async (url) => String(url).includes("/ajax/illust/1/pages")
+        ? { ok: true, json: async () => ({ error: false, body: [{ urls: { original: "https://i.pximg.net/img-original/img/2026/01/01/00/00/00/1_p0.png" } }] }) }
+        : String(url).endsWith("/rendered")
+          ? { ok: true, blob: async () => new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="480" height="720"><rect width="480" height="720" fill="#cadbc9"/><text x="35" y="75">Translated raster fixture</text></svg>'], { type: "image/svg+xml" }) }
+          : { ok: true, json: async () => ({ protocol_version: 3, stage: "completed", revision: 9, result: structuredClone(window.fixture) }) };
     });
     await page.goto("https://www.pixiv.net/en/artworks/1");
     for (const name of ["text-fit", "raster-loader", "job-watcher", "image-visibility", "prefetch", "page-count", "export-context", "batch", "region-inspector", "content-script"]) {
@@ -43,7 +45,8 @@ const path = require("node:path");
     }
     await page.evaluate(() => window.receive({ type: "PIXIV_AT_TRANSLATE_VISIBLE" }, {}, () => {}));
     const exportContext = await page.evaluate(() => new Promise((resolve) => window.receive({ type: "PIXIV_AT_EXPORT_CONTEXT" }, {}, resolve)));
-    assert.deepEqual(exportContext, { ok: true, workId: "1", pageIndex: 0, expectedPages: 1 });
+    assert.deepEqual(exportContext, { ok: true, workId: "1", pageIndex: 0, expectedPages: 1,
+      originalUrls: ["https://i.pximg.net/img-original/img/2026/01/01/00/00/00/1_p0.png"] });
     await page.getByRole("button", { name: "Inspect text", exact: true }).click();
     await page.getByLabel("Text region", { exact: true }).selectOption("region-2");
     assert.equal(await page.getByLabel("Recognized Japanese", { exact: true }).inputValue(), "エミリア");

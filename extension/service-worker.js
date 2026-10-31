@@ -6,7 +6,7 @@ const DEFAULT_SETTINGS = Object.freeze({
 });
 const PROTOCOL_VERSION = 3;
 const PROTOCOL_MISMATCH_MESSAGE =
-  "Extension/backend protocol mismatch. Restart the backend, reload extension 0.7.2, and fully refresh this Pixiv tab.";
+  "Extension/backend protocol mismatch. Restart the backend, reload extension 0.7.3, and fully refresh this Pixiv tab.";
 
 // Cache metadata, not image bytes. Sharing the in-flight request also keeps a
 // visible page and its prefetch neighbours from fetching the same page list.
@@ -64,19 +64,6 @@ async function artworkPageRecords(workId) {
   return entry;
 }
 
-function validatedOriginalUrl(page, workId, pageIndex) {
-  try {
-    const original = new URL(page?.urls?.original);
-    const identity = original.pathname.match(/\/img-original\/img\/(?:\d+\/){6}(\d+)_p(\d+)\.(jpe?g|png|webp|gif)$/i);
-    if (original.protocol !== "https:" || original.hostname !== "i.pximg.net" ||
-        original.username || original.password || original.port || !identity ||
-        identity[1] !== workId || Number(identity[2]) !== pageIndex) return null;
-    return { url: original.href, extension: identity[3].toLowerCase().replace("jpeg", "jpg") };
-  } catch (_) {
-    return null;
-  }
-}
-
 async function fetchSourceImage(url, preferOriginal, displaySize) {
   const original = preferOriginal ? await originalImageUrl(url, displaySize) : null;
   const candidates = original ? [original, url.href] : [url.href];
@@ -114,13 +101,6 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message?.type === "PIXIV_AT_DOWNLOAD_ORIGINAL_WORK") {
-    if (_sender.id !== chrome.runtime.id || _sender.url !== chrome.runtime.getURL("popup.html")) return false;
-    downloadOriginalWork(message)
-      .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
-    return true;
-  }
   if (message?.type === "PIXIV_AT_EXPORT") {
     // Downloads are initiated only by our popup, never by website scripts.
     if (_sender.id !== chrome.runtime.id || _sender.url !== chrome.runtime.getURL("popup.html")) return false;
@@ -240,7 +220,7 @@ async function exportSaved({ kind, workId, pageIndex, expectedPages }) {
   } catch (_) {
     throw new Error("Cannot reach the backend to export. Start or restart the backend and retry.");
   }
-  if (response.status === 404) throw new Error("Restart the updated backend for export support, then reload extension 0.7.2 and refresh this Pixiv tab.");
+  if (response.status === 404) throw new Error("Restart the updated backend for export support, then reload extension 0.7.3 and refresh this Pixiv tab.");
   if (!response.ok) throw new Error(`Backend could not list saved images (${response.status}). Retry the export.`);
   let manifest;
   try { manifest = await response.json(); } catch (_) {
@@ -274,43 +254,6 @@ async function exportSaved({ kind, workId, pageIndex, expectedPages }) {
   }
   if (pages.some((page) => page.partial)) warnings.push("Includes partially translated pages.");
   return { downloadId, filename, warning: warnings.join(" ") };
-}
-
-async function downloadOriginalWork({ workId, expectedPages }) {
-  if (typeof workId !== "string" || !/^[1-9][0-9]{0,19}$/.test(workId)) {
-    throw new Error("Open a Pixiv artwork page before downloading originals.");
-  }
-  const entry = await artworkPageRecords(workId);
-  if (!entry?.pages?.length) {
-    throw new Error("Could not read this work's Pixiv page list. Sign in to Pixiv, refresh the page, and retry.");
-  }
-  if (entry.pages.length > 1000) throw new Error("This work has too many pages to download in one run.");
-  if (Number.isInteger(expectedPages) && expectedPages > 0 && entry.pages.length !== expectedPages) {
-    throw new Error(`Pixiv returned ${entry.pages.length} of ${expectedPages} pages. Refresh the work and retry; no downloads were started.`);
-  }
-  const files = entry.pages.map((page, index) => validatedOriginalUrl(page, workId, index));
-  if (files.some((file) => !file)) {
-    throw new Error("Pixiv did not provide a valid original image for every page. No downloads were started.");
-  }
-
-  const started = [];
-  try {
-    for (let offset = 0; offset < files.length; offset += 3) {
-      const group = files.slice(offset, offset + 3);
-      const downloads = await Promise.all(group.map((file, index) => chrome.downloads.download({
-        url: file.url,
-        filename: `Pixiv AutoTranslate/pixiv-${workId}-p${String(offset + index + 1).padStart(3, "0")}-original.${file.extension}`,
-        conflictAction: "uniquify",
-        saveAs: false,
-      })));
-      started.push(...downloads);
-    }
-  } catch (error) {
-    const detail = error?.message || "Chrome could not start the downloads.";
-    if (!started.length) throw new Error(detail);
-    throw new Error(`Started ${started.length} of ${files.length} original downloads before Chrome stopped: ${detail}`);
-  }
-  return { downloadCount: started.length, workId, folder: "Downloads/Pixiv AutoTranslate" };
 }
 
 function normalizeBackendUrl(value) {

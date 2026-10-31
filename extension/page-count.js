@@ -16,7 +16,7 @@
     return Number.isInteger(pageCount) && pageCount > 0 ? pageCount : null;
   }
 
-  async function fetchPageCountFromApi(
+  async function fetchArtworkPagesFromApi(
     workId,
     { fetchImpl = (...args) => fetch(...args), timeoutMs = AJAX_TIMEOUT_MS } = {}
   ) {
@@ -36,13 +36,18 @@
       const payload = await response.json();
       // A gated or deleted work answers with error:true and a null body.
       if (payload?.error || !Array.isArray(payload?.body)) return null;
-      return payload.body.length || null;
+      return payload.body;
     } catch (_error) {
       // A missing count only costs the progress bar its total.
       return null;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function fetchPageCountFromApi(workId, options = {}) {
+    const pages = await fetchArtworkPagesFromApi(workId, options);
+    return pages?.length || null;
   }
 
   // The free source first, the network only when it cannot answer.
@@ -55,6 +60,7 @@
   }
 
   globalThis.PixivAutoTranslatePages = Object.freeze({
+    fetchArtworkPagesFromApi,
     fetchPageCountFromApi,
     pageCountFromPreload,
     resolvePageCount,

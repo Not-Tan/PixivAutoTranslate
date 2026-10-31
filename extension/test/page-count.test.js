@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 
 require("../page-count.js");
 
-const { fetchPageCountFromApi, pageCountFromPreload, resolvePageCount } =
+const { fetchArtworkPagesFromApi, fetchPageCountFromApi, pageCountFromPreload, resolvePageCount } =
   globalThis.PixivAutoTranslatePages;
 
 const WORK = "137104895";
@@ -55,6 +55,11 @@ async function apiCases() {
   assert.equal(count, 3);
   assert.match(requested.url, /\/ajax\/illust\/137104895\/pages/);
   assert.equal(requested.init.credentials, "same-origin");
+
+  const original = `https://i.pximg.net/img-original/img/2026/01/01/00/00/00/${WORK}_p0.png`;
+  assert.deepEqual(await fetchArtworkPagesFromApi(WORK, {
+    fetchImpl: async () => jsonResponse({ error: false, body: [{ urls: { original } }] }),
+  }), [{ urls: { original } }]);
 
   // A gated or deleted work answers with error:true and no body.
   assert.equal(
