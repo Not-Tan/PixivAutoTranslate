@@ -1,7 +1,6 @@
 # Pixiv AutoTranslate
 
-An in-browser manga translation system with local OCR, cleanup, and typesetting, described in
-`Pixiv Image Translation Program.pdf`.
+An in-browser manga translation system with local OCR, cleanup, and typesetting.
 
 The repository uses replaceable AI stages. It starts in a zero-download mock mode,
 and includes opt-in PaddleOCR detection/recognition plus contextual translation
@@ -71,8 +70,7 @@ and the same download URL without `page_index` downloads the ZIP. Optional
 ## Try Gemini API translation (0.6.0)
 
 Gemini is optional. The existing Ollama configuration keeps working until you
-explicitly change the provider in `backend/.env`. Your current `.env` is not
-overwritten by this update. Protocol 3 is unchanged.
+explicitly change the provider in `backend/.env`.
 
 ### Get a free-tier API key
 
