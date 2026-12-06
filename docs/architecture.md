@@ -304,6 +304,187 @@ Future provider work:
 - Benchmark the heuristic container/mask path against a learned bubble and text
   segmentation model; reserve a generative adapter for text over detailed art.
 
+## Pipeline details
+
+How each stage currently behaves (0.7.x). User-facing settings are in
+[configuration.md](configuration.md); release history is in [CHANGELOG.md](CHANGELOG.md).
+
+### Image source and original resolution
+
+- For Pixiv `img-master` previews, the extension asks Pixiv's artwork-page metadata for the
+  exact original URL, including the correct file extension. Page metadata is shared across
+  concurrent requests and cached briefly. If the metadata or the original is unavailable,
+  times out, isn't an image or is larger than 25 MiB, translation falls back to the
+  displayed preview. The metadata lookup is limited to 3 seconds and the original download
+  to 8 seconds.
+- Detection uses a reduced image, capped by `PIXIV_AT_OCR_DETECTION_MAX_SIDE` (1920 by
+  default). PaddleOCR recognition and Manga OCR use crops from the full-resolution image.
+  Downloading originals can increase transfer time and memory use.
+- Orientation and crop rotation use the image's actual pixel dimensions, on portrait and
+  landscape pages alike. Region coordinates stay normalised for display.
+
+### OCR detection, grouping and recovery
+
+- If a page produces at most twelve detections, two overlapping left/right tile passes run
+  at a 1600-pixel longest side. Results from all passes are mapped back to the full image and
+  de-duplicated before recognition, which improves outlined manga text without multiplying
+  detector work on normal pages.
+- Recognition receives only padded text-region crops from the original image. Vertical crops
+  are rotated for the recogniser and processed in batches of 8.
+- Blank PaddleOCR readings with credible detections can use the Manga OCR budget of at most
+  four blocks per page. Recovery requires strong detector evidence, Japanese output and a
+  plausible text length; a failed recovery never creates a cleanup patch, and readable
+  neighbouring columns survive it. Confident single Japanese characters are kept, weak
+  fragments need matching vertical text nearby, and isolated Latin, digit or punctuation
+  noise is rejected.
+- Tiny or weakly supported boxes are discarded after refinement, so detector noise and Manga
+  OCR hallucinations don't turn into visible cleanup patches. Vertical grouping caps a
+  block's total width, so a chain of nearby columns can't absorb unrelated text across the
+  image. Neighbouring columns also need matching HSV ink signatures, so black- and
+  purple-outlined dialogue stay in separate blocks.
+
+### Manga OCR selection
+
+After PaddleOCR lines are merged into blocks, Manga OCR re-reads only blocks that:
+
+- have confidence below `0.55`;
+- are less than `0.75` Japanese characters;
+- contain even one ASCII letter or digit inside Japanese text; or
+- contain a one-edit near-match to a katakana glossary term.
+
+Up to four such blocks are checked per page; clean vertical text alone doesn't trigger it.
+Manga OCR receives the complete original-resolution block crop without rotation, keeping
+multi-line and vertical context. Its output must contain several Japanese characters with
+enough Japanese density. If PaddleOCR found no Japanese, its original detection and
+recognition confidence must also be credible before Manga OCR may replace it. Missing
+models, weak evidence, inference errors or suspicious output fall back to the PaddleOCR text
+without failing the job. A high-confidence Japanese PaddleOCR result is kept when the two
+recognisers disagree substantially, so the specialist pass can't make clean printed text
+worse.
+
+### Translation, validation and repair
+
+- Every job uses TranslateGemma's single-user Japanese-to-English prompt with numbered
+  region markers. The prompt asks it to keep every clause, intention, name, honorific, sound
+  effect and tone without summarising.
+- Output must contain each marker exactly once, be non-empty and English-only, and pass a
+  conservative completeness check against the source. That check ignores elongation marks
+  and repeated sound units, so `ドドドドドド` may become a single English word. Full-width
+  Latin output such as `ＯＫ` is normalised to ASCII before validation and typesetting.
+- Deficient regions get one batch repair, then one isolated attempt per region that's still
+  unresolved. Valid translations are kept. Regions still without valid English keep their
+  Japanese and report a reviewable error; provider errors before any translation arrives
+  still fail the job clearly.
+- Glossary terms and katakana near-matches must use the configured English spelling, or the
+  region is retried. Near-matches are normalised deterministically in the prompt, while the
+  original OCR string stays in the diagnostics.
+- **Prompt priming.** Every prompt starts with the same fixed instructions (about 90 tokens),
+  and reading them used to take 7–9 seconds per page on CPU. Gemma's sliding-window cache can
+  only resume from a snapshot taken four tokens before the end of an earlier prompt, which
+  pages never share. So before each page, the backend sends a one-token raw request that
+  stops at the instructions, leaving a snapshot every page prompt can reuse. That costs about
+  half a second and cuts prompt reading to 1–2 seconds for a typical page. Everything
+  page-specific (retry notes, glossary terms, the text) comes after the instructions, and
+  priming is skipped for models whose chat template isn't Gemma's.
+- The Gemini provider shares the same validation. Each new page normally makes one structured
+  request, plus at most one repair request for deficient regions.
+
+### Cleanup and typesetting
+
+Each original OCR column is cleaned separately, even when several columns were translated as
+one paragraph. Uniform bubble and panel interiors get a matched solid cover; gently varying
+backgrounds get a fitted per-channel gradient; safe outlined-glyph masks use bounded OpenCV
+Telea inpainting in an isolated subprocess; and uncertain texture falls back to the best
+locally matched opaque patch. Patches extend just past the glyphs and feather over 4–8
+pixels, while their interior stays fully opaque so no Japanese shows through the English.
+All source regions are cleaned before any English is drawn.
+
+Free-floating English is anchored near the original image edge and capped at 5.5% of the
+image width, or about 1.15 times the detected Japanese glyph size. Text colour follows the
+reconstructed background brightness and gets a restrained contrasting outline only when
+needed.
+
+In the text-box (DOM) fallback, text is fitted to each box at runtime: words stay intact,
+the largest readable font that fits is chosen, and the layout is recalculated when Pixiv
+resizes the artwork.
+
+### Region review and the stage cache
+
+- **Inspect text** opens a review session tied to the backend job. **Save English**
+  re-renders with your wording without running OCR or translation again; **Correct OCR &
+  translate** saves the Japanese correction and translates only that region; **Retry
+  translation** retries a region from its saved Japanese. OCR confidence measures
+  recognition, not translation accuracy.
+- A review session expires with its job; **Translate visible artwork** reopens the saved
+  image. Corrections made against an outdated result are rejected instead of overwriting
+  newer edits, and only the exact original image bytes can be submitted with a correction.
+  Corrections reuse the completed job's actual source URL, even if the browser shows a
+  resized preview.
+- OCR results and pre-render translations are cached separately under
+  `backend/.cache/results/stages` (or `stages` in your result-cache directory). This JSON-only
+  cache is capped at 128 MiB and removes the least recently used entries. A model or
+  glossary change can reuse detection and recognition; a rendering change can reuse both OCR
+  and translations. Refinement and grouping may run again when their settings change.
+- Corrections survive restarts and refreshes under the same OCR and translation settings.
+  They're cached data, not a permanent export: clearing or evicting the caches removes them.
+  OCR, pre-render and rendered cache revisions bypass old results, so old corrections aren't
+  migrated to a new OCR layout. Diagnostics report `ocr_cache_hit` and
+  `translation_cache_hit` separately.
+
+### Job protocol and completion
+
+- The backend and extension use job protocol `3`. The extension polls the authoritative job
+  snapshot immediately and then every 750 milliseconds, aborting each request after three
+  seconds. Five failures in a row become an explicit "backend unreachable" error. When the
+  computer is short of memory, the backend can be slower than that while it works; the job
+  still finishes and is saved, and reloading the page shows it.
+- A saved page can be `completed` on the very first poll. Only the newest job for an image may
+  update its overlay, and polling stops when that image disappears or the Pixiv route
+  changes. Auto-translate waits briefly for Pixiv's reader layout to settle and skips artwork
+  covered by a foreground reader image, so a translated base image can't appear behind the
+  `#1`, `#2`… page viewer.
+- Every snapshot includes `message`, `progress`, `revision` and `updated_at`. The 600-second
+  watchdog starts when a page begins processing, so time in the queue doesn't count, and a
+  timed-out job is stopped so the next page can start. The backend attaches the result and
+  PNG before publishing `completed`; diagnostic formatting and log writes happen afterwards,
+  outside the API event loop.
+- The popup shows the installed extension and protocol versions. A mismatch tells you to
+  restart the backend, reload the extension and refresh Pixiv tabs.
+
+### Cache-first submission
+
+- Before fetching Pixiv page metadata or downloading any image, the extension sends the
+  displayed image URL and dimensions to `POST /v1/jobs/cache`. The backend rebuilds a small
+  source index from the cache files after a restart. A matching saved result becomes an
+  immediately completed job with its PNG: no download, OCR, model or rendering.
+- Full-page preview and original sizes can share a result when the artwork ID, page, image
+  revision, aspect ratio and translation settings match. Transformed or cropped CDN paths need
+  an exact path match; uncertain images go through the normal download-and-content-hash route.
+  Manual corrections are preferred over unedited variants and keep their exact original
+  source for further edits.
+- The lookup is limited to two seconds on the backend and three in the extension; a miss or
+  failure falls back to normal submission. Model checks use metadata only and never load
+  Ollama. Timings for a cache hit describe this lookup, not the original job.
+- Completed results and their PNGs are stored by SHA-256 content hash. The cache namespace
+  includes the OCR and translation settings, so changing providers, models or the capture
+  algorithm never reuses an incompatible result.
+
+### Diagnostics
+
+Every completed job (real or mock) records its cache status and millisecond timings for:
+cache lookup, image download and decoding, OCR model loading, detection, recognition, OCR
+overhead, Manga OCR loading and inference, translation (model and digest, repair count,
+instruction priming time, prompt and output token counts, generation speed), Ollama model
+loading, prompt evaluation and generation, and the whole backend pipeline. Raster jobs also
+time bubble detection, mask creation, cleanup, typesetting and PNG encoding.
+
+Diagnostics also include the resized detector size, the number of detection passes and
+recognition crops, Manga OCR selected/refined/fallback counts, and the recogniser used for
+each final block. Each completed region keeps its exact PaddleOCR source segments and their
+boxes, final source text, confidence, orientation, paired translation, detected bubble box,
+cleanup mode (`solid_cover`, `gradient_cover`, `inpainted_cover` or `fallback_cover`),
+reconstruction confidence, covered pixel and segment counts, and fitted font size.
+
 ## Production work still required
 
 1. Benchmark the PaddleOCR adapter on representative Pixiv artwork.
