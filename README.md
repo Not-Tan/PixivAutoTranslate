@@ -132,8 +132,23 @@ Leave this window open while you read. To start the backend automatically instea
 
 **7. Translate a page.** Open a Pixiv artwork, click the extension icon and choose
 **Translate visible artwork**. A label on the image shows progress. The first page takes
-about a minute because the model has to load; on a laptop CPU, the demo page took 52
-seconds. Later pages are quicker, and pages you've already translated appear immediately.
+about a minute because the model has to load. Later pages are quicker, and pages you've
+already translated appear immediately (see [Speed](#speed)).
+
+## Speed
+
+Measured with the demo page on a laptop (16 GB RAM, CPU only, no graphics card), using
+local translation with Ollama:
+
+| Situation | Time |
+|---|---|
+| Page already translated (saved result) | **under 0.03 s** on the backend; it appears as soon as Pixiv finishes loading the page |
+| New page, model already loaded | **17–24 s** |
+| New page, model not loaded yet | **about 60 s**, of which about 40 s is loading the model |
+
+Ollama unloads the model after one idle minute, so the first new page after a break is the
+slow case again. To keep the model loaded longer, at the cost of memory, raise
+`PIXIV_AT_OLLAMA_KEEP_ALIVE` (see [docs/configuration.md](docs/configuration.md#ollama-local)).
 
 ## Using the extension
 
